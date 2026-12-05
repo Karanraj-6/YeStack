@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server.ts",
+    "dev:stdio": "tsx src/server.ts --stdio",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "start:stdio": "node dist/server.js --stdio"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -20,5 +22,8 @@
     "@types/node": "^20.0.0",
     "tsx": "^4.23.15",
     "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=22.23.2"
   }
 }

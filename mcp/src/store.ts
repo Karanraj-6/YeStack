@@ -214,6 +214,18 @@ export async function initializeStore() {
   await getCollection();
 }
 
+export async function pingDatabase() {
+  await getCollection();
+  await client?.db(databaseName).command({ ping: 1 });
+}
+
+export async function closeStore() {
+  await client?.close();
+  client = undefined;
+  fileBucket = undefined;
+  collectionPromise = undefined;
+}
+
 export async function addPolicy(input: PreparedPolicyInput) {
   const collection = await getCollection();
   const now = Date.now();

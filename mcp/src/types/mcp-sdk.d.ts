@@ -7,11 +7,21 @@ declare module "@modelcontextprotocol/sdk/server/mcp.js" {
       handler: (input: any) => Promise<any>,
     ): void;
     connect(transport: unknown): Promise<void>;
+    close(): Promise<void>;
   }
 }
 
 declare module "@modelcontextprotocol/sdk/server/stdio.js" {
   export class StdioServerTransport {
     constructor();
+  }
+}
+
+declare module "@modelcontextprotocol/sdk/server/streamableHttp.js" {
+  import type { IncomingMessage, ServerResponse } from "node:http";
+
+  export class StreamableHTTPServerTransport {
+    constructor(options?: { sessionIdGenerator?: (() => string) | undefined; enableJsonResponse?: boolean });
+    handleRequest(request: IncomingMessage, response: ServerResponse, parsedBody?: unknown): Promise<void>;
   }
 }
