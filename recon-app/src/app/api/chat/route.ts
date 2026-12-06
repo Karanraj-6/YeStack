@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getProvider, providerErrorMessage, type ProviderSelection } from "@/lib/llm/provider";
+import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import {
   createConversation,
   getConversation,
@@ -20,10 +21,39 @@ const ProviderRequestSchema = z.discriminatedUnion("provider", [
   z.object({ provider: z.literal("litellm"), apiKey: z.string().trim().max(4096).optional(), model: z.string().trim().min(1).max(160), baseUrl: z.string().trim().url().max(500) }).strict(),
 ]);
 
+const TranscriptMessageSchema = z.union([
+  z.object({ role: z.enum(["system", "developer", "user"]), content: z.string().max(40_000) }).strict(),
+  z.object({
+    role: z.literal("assistant"),
+    content: z.string().max(40_000).nullable(),
+    tool_calls: z.array(z.object({
+      id: z.string().min(1).max(256),
+      type: z.literal("function"),
+      function: z.object({ name: z.string().min(1).max(256), arguments: z.string().max(100_000) }).strict(),
+      extra_content: z.object({ google: z.object({ thought_signature: z.string().max(100_000) }).strict() }).strict().optional(),
+    }).strict()).max(32).optional(),
+  }).strict(),
+  z.object({ role: z.literal("tool"), tool_call_id: z.string().min(1).max(256), name: z.string().max(256).optional(), content: z.string().max(100_000) }).strict(),
+]);
+
+const AgentStateSchema = z.object({
+  summary: z.string().max(40_000),
+  workingMemory: z.object({
+    objective: z.string().max(20_000),
+    keyFacts: z.array(z.string().max(8_000)).max(100),
+    unresolvedQuestions: z.array(z.string().max(8_000)).max(100),
+    policyReferences: z.array(z.object({
+      policyId: z.string().max(256), versionId: z.string().max(256), version: z.number().optional(), title: z.string().max(1_000), excerpt: z.string().max(8_000).optional(),
+    }).strict()).max(50),
+  }).strict(),
+  transcript: z.array(TranscriptMessageSchema).max(500),
+}).strict();
+
 const RequestSchema = z.object({
   conversationId: z.string().uuid().nullable().optional(),
   message: z.string().trim().min(1).max(20_000),
   history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(20_000) }).strict()).max(30).optional(),
+  agentState: AgentStateSchema.optional(),
   attachmentIds: z.array(z.string().min(1)).max(8).optional(),
   provider: ProviderRequestSchema,
 }).strict();
@@ -64,6 +94,15 @@ export async function POST(request: Request) {
       }));
       const firstUserMessage = history.find((message) => message.role === "user")?.content;
       if (firstUserMessage) conversation.title = firstUserMessage.replace(/\s+/g, " ").slice(0, 72) || "New chat";
+    }
+    if (body.history) {
+      conversation.messages = body.history.map(({ role, content }, index) => ({ id: randomUUID(), role, content, createdAt: Date.now() - (body.history!.length - index) }));
+    }
+    if (body.agentState) {
+      conversation.summary = body.agentState.summary;
+      conversation.workingMemory = body.agentState.workingMemory;
+      conversation.transcript = body.agentState.transcript as ChatCompletionMessageParam[];
+      conversation.compactedThrough = 0;
     }
     const id = conversation._id;
 
@@ -140,6 +179,12 @@ export async function POST(request: Request) {
               send({ type: "error", message });
             }
           } finally {
+            send({
+              type: "conversation_state",
+              summary: conversation.summary,
+              workingMemory: conversation.workingMemory,
+              contextTranscript: conversation.transcript.slice(conversation.compactedThrough),
+            });
             try { controller.close(); } catch { /* The stream was already cancelled. */ }
           }
         })();

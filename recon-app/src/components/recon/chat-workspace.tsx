@@ -25,6 +25,7 @@ import { useWorkspaceStore } from "@/lib/workspace-store";
 import { useProviderStore } from "@/lib/provider-store";
 import type { ProviderSelection } from "@/lib/llm/provider";
 import { DEFAULT_MCP_NAME, DEFAULT_MCP_URL } from "@/lib/mcp-defaults";
+import { createLocalConversation, deleteLocalConversation, getLocalConversation, initializeConversationStore, listLocalConversations, renameLocalConversation, saveLocalConversation, type LocalConversation } from "@/lib/client/conversation-store";
 
 type ConversationItem = { id: string; title: string; updatedAt: number };
 type DiscoveredTool = { name: string; title?: string; description?: string; readOnly: boolean; inputSchema?: Record<string, unknown> };
@@ -323,21 +324,22 @@ export function ChatWorkspace() {
   const providerPromptedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const workspaceSession = useQuery({ queryKey: ["workspace-session"], queryFn: async () => readJson<{ ready: true }>(await fetch("/api/session")), staleTime: Number.POSITIVE_INFINITY });
-  const conversationList = useQuery({ queryKey: ["conversations"], enabled: workspaceSession.isSuccess, queryFn: async () => (await readJson<{ conversations: ConversationItem[] }>(await fetch("/api/conversations"))).conversations });
-  const selectedId = activeId || conversationList.data?.[0]?.id || null;
-  const selected = useQuery({ queryKey: ["conversation", selectedId], enabled: Boolean(selectedId) && workspaceSession.isSuccess, queryFn: async () => (await readJson<{ conversation: { id: string; title: string; messages: ChatMessage[] } }>(await fetch(`/api/conversations/${selectedId}`))).conversation });
+  const localDatabase = useQuery({ queryKey: ["local-db-ready"], queryFn: initializeConversationStore, enabled: typeof window !== "undefined", staleTime: Number.POSITIVE_INFINITY, retry: false });
+  const conversationList = useQuery({ queryKey: ["conversations"], enabled: localDatabase.isSuccess, queryFn: listLocalConversations });
+  const selectedId = activeId && conversationList.data?.some((item) => item.id === activeId) ? activeId : conversationList.data?.[0]?.id || null;
+  const selected = useQuery({ queryKey: ["conversation", selectedId], enabled: Boolean(selectedId) && localDatabase.isSuccess, queryFn: () => getLocalConversation(selectedId!) });
   const connectionList = useQuery({ queryKey: ["connections"], enabled: workspaceSession.isSuccess, queryFn: async () => (await readJson<{ connections: ConnectionItem[] }>(await fetch("/api/connections"))).connections });
-  const createChat = useMutation({ mutationFn: async () => { await queryClient.ensureQueryData({ queryKey: ["workspace-session"], queryFn: async () => readJson<{ ready: true }>(await fetch("/api/session")) }); return (await readJson<{ conversation: { id: string; title: string } }>(await fetch("/api/conversations", { method: "POST" }))).conversation; }, onSuccess: async (conversation) => { setActiveId(conversation.id); setLiveMessages([]); setLiveConversationId(null); await queryClient.invalidateQueries({ queryKey: ["conversations"] }); } });
+  const createChat = useMutation({ mutationFn: createLocalConversation, onSuccess: async (conversation) => { setActiveId(conversation.id); setLiveMessages([]); setLiveConversationId(null); queryClient.setQueryData(["conversation", conversation.id], conversation); await queryClient.invalidateQueries({ queryKey: ["conversations"] }); } });
   useEffect(() => () => abortRef.current?.abort(), []);
   const messages = useMemo(() => streaming || (selectedId && selectedId === liveConversationId) ? liveMessages : (selected.data?.messages as UiMessage[] | undefined) || (selected.isLoading ? [] : liveMessages), [liveConversationId, liveMessages, selected.data?.messages, selected.isLoading, selectedId, streaming]);
   const filtered = useMemo(() => (conversationList.data || []).filter((item) => item.title.toLowerCase().includes(search.toLowerCase())), [conversationList.data, search]);
   const activeConnections = connectionList.data?.filter((item) => item.enabled) || [];
 
   useEffect(() => {
-    if (!workspaceSession.isSuccess || providerPromptedRef.current) return;
+    if (!localDatabase.isSuccess || providerPromptedRef.current) return;
     providerPromptedRef.current = true;
     if (!providerSelection && !panel) setPanel("provider");
-  }, [panel, providerSelection, setPanel, workspaceSession.isSuccess]);
+  }, [localDatabase.isSuccess, panel, providerSelection, setPanel]);
 
   const discardPendingAttachments = useCallback((conversationId: string | null = selectedId) => {
     if (conversationId) {
@@ -401,11 +403,35 @@ export function ChatWorkspace() {
     const at = Date.now();
     const userMessage: UiMessage = { id: crypto.randomUUID(), role: "user", content: value, createdAt: at, ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
     const assistantMessage: UiMessage = { id: crypto.randomUUID(), role: "assistant", content: "", createdAt: at, activities: [], citations: [], streaming: true };
-    setLiveMessages([...messages, userMessage, assistantMessage]); setLiveConversationId(conversationId); setInput(""); setStreaming(true);
+    let conversation: LocalConversation | null;
+    try { conversation = await getLocalConversation(conversationId); }
+    catch (caught) { setError(caught instanceof Error ? caught.message : "Could not read the local conversation."); return; }
+    if (!conversation) { setError("That local conversation could not be found. Start a new chat."); return; }
+    conversation = {
+      ...conversation,
+      title: conversation.messages.length ? conversation.title : value.replace(/\s+/g, " ").slice(0, 72) || "New chat",
+      updatedAt: at,
+      messages: [...conversation.messages, userMessage, assistantMessage],
+    };
+    let turnMessages: UiMessage[] = conversation.messages;
+    const updateTurn = (update: (current: UiMessage[]) => UiMessage[]) => {
+      turnMessages = update(turnMessages);
+      setLiveMessages(turnMessages);
+    };
+    setLiveMessages(turnMessages); setLiveConversationId(conversationId); setInput(""); setStreaming(true);
+    try {
+      await saveLocalConversation(conversation);
+      queryClient.setQueryData(["conversation", conversationId], conversation);
+      await queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not save the conversation locally.");
+      setStreaming(false);
+      return;
+    }
     const controller = new AbortController(); abortRef.current = controller;
     try {
-      const history = messages.filter((message) => message.role === "user" || message.role === "assistant").slice(-30).map(({ role, content }) => ({ role, content }));
-      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId, message: value, history, provider: providerSelection, ...(pendingAttachments.length ? { attachmentIds: pendingAttachments.map((file) => file.id) } : {}) }), signal: controller.signal });
+      const history = conversation.messages.slice(0, -2).filter((message) => message.role === "user" || message.role === "assistant").slice(-30).map(({ role, content }) => ({ role, content }));
+      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId, message: value, history, agentState: { summary: conversation.summary, workingMemory: conversation.workingMemory, transcript: conversation.contextTranscript }, provider: providerSelection, ...(pendingAttachments.length ? { attachmentIds: pendingAttachments.map((file) => file.id) } : {}) }), signal: controller.signal });
       if (!response.ok || !response.body) { const failure = await response.json().catch(() => ({})) as { error?: string }; throw new Error(failure.error || `Chat request failed (${response.status}).`); }
       setPendingAttachments([]);
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
@@ -414,21 +440,26 @@ export function ChatWorkspace() {
           const id = event.conversationId;
           const title = typeof event.title === "string" ? event.title : "New chat";
           setActiveId(id);
+          conversation.title = title;
           queryClient.setQueryData<ConversationItem[]>(["conversations"], (current = []) => [{ id, title, updatedAt: Date.now() }, ...current.filter((item) => item.id !== id)]);
-          void fetch(`/api/conversations/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) }).catch(() => undefined);
         }
-        else if (event.type === "text_delta" && typeof event.delta === "string") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, content: message.content + event.delta } : message));
-        else if (event.type === "activity" && typeof event.label === "string") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []), { id: crypto.randomUUID(), name: "recon.runtime", title: event.label as string, status: "success" }] } : message));
+        else if (event.type === "text_delta" && typeof event.delta === "string") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, content: message.content + event.delta } : message));
+        else if (event.type === "activity" && typeof event.label === "string") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []), { id: crypto.randomUUID(), name: "recon.runtime", title: event.label as string, status: "success" }] } : message));
         else if (event.type === "tool_start" || event.type === "approval_required") {
           const activity: ToolActivity = { id: String(event.callId), name: String(event.tool), title: String(event.title || event.tool), status: event.type === "approval_required" ? "pending" : "running", ...(typeof event.approvalId === "string" || event.type === "approval_required" ? { approvalId: String(event.approvalId || event.callId) } : {}), input: event.input };
-          setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
+          updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
         } else if (event.type === "tool_result" && event.activity && typeof event.activity === "object") {
           const activity = event.activity as ToolActivity;
-          setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
-        } else if (event.type === "policy_evidence" && Array.isArray(event.citations)) setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, citations: event.citations as Citation[] } : message));
-        else if (event.type === "message_completed" && event.message && typeof event.message === "object") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...(event.message as UiMessage), streaming: false } : message));
+          updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
+        } else if (event.type === "policy_evidence" && Array.isArray(event.citations)) updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, citations: event.citations as Citation[] } : message));
+        else if (event.type === "message_completed" && event.message && typeof event.message === "object") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...(event.message as UiMessage), streaming: false } : message));
+        else if (event.type === "conversation_state") {
+          if (typeof event.summary === "string") conversation.summary = event.summary;
+          if (event.workingMemory && typeof event.workingMemory === "object") conversation.workingMemory = event.workingMemory as LocalConversation["workingMemory"];
+          if (Array.isArray(event.contextTranscript)) conversation.contextTranscript = event.contextTranscript as LocalConversation["contextTranscript"];
+        }
         else if (event.type === "error" && typeof event.message === "string") setError(event.message);
-        else if (event.type === "stopped") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, streaming: false, stopped: true } : message));
+        else if (event.type === "stopped") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, streaming: false, stopped: true } : message));
       };
       while (true) {
         const { done, value: chunk } = await reader.read(); if (done) break;
@@ -440,27 +471,36 @@ export function ChatWorkspace() {
           boundary = buffer.indexOf("\n\n");
         }
       }
+      conversation.messages = turnMessages.map((message) => ({ ...message, streaming: false }));
+      conversation.updatedAt = Date.now();
+      await saveLocalConversation(conversation);
+      queryClient.setQueryData(["conversation", conversationId], conversation);
       await Promise.all([queryClient.invalidateQueries({ queryKey: ["conversation", conversationId] }), queryClient.invalidateQueries({ queryKey: ["conversations"] })]);
     } catch (caught) {
       if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : "The assistant request failed.");
-      setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, streaming: false } : message));
+      updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, streaming: false, ...(controller.signal.aborted ? { stopped: true } : {}) } : message));
+      conversation.messages = turnMessages.map((message) => ({ ...message, streaming: false }));
+      conversation.updatedAt = Date.now();
+      await saveLocalConversation(conversation);
+      queryClient.setQueryData(["conversation", conversationId], conversation);
     } finally { setStreaming(false); abortRef.current = null; }
-  }, [createChat, messages, pendingAttachments, providerSelection, queryClient, selectedId, setActiveId, setPanel, streaming, uploadProgress.length]);
+  }, [createChat, pendingAttachments, providerSelection, queryClient, selectedId, setActiveId, setPanel, streaming, uploadProgress.length]);
 
   const renameConversation = async (conversation: ConversationItem) => {
     const title = window.prompt("Rename conversation", conversation.title)?.trim();
     if (!title || title === conversation.title) return;
     try {
-      await readJson(await fetch(`/api/conversations/${conversation.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) }));
-      await queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      await renameLocalConversation(conversation.id, title);
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ["conversations"] }), queryClient.invalidateQueries({ queryKey: ["conversation", conversation.id] })]);
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not rename conversation."); }
   };
 
   const removeConversation = async (conversation: ConversationItem) => {
     if (!window.confirm(`Delete “${conversation.title}” and its attached files?`)) return;
     try {
-      await readJson(await fetch(`/api/conversations/${conversation.id}`, { method: "DELETE" }));
+      await deleteLocalConversation(conversation.id);
       if (selectedId === conversation.id) { abortRef.current?.abort(); setActiveId(null); setLiveMessages([]); setPendingAttachments([]); }
+      queryClient.removeQueries({ queryKey: ["conversation", conversation.id] });
       await queryClient.invalidateQueries({ queryKey: ["conversations"] });
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not delete conversation."); }
   };
@@ -475,7 +515,7 @@ export function ChatWorkspace() {
           {searchOpen ? <input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search recent chats" className="mx-1 h-9 rounded-lg border border-white/10 bg-black/20 px-3 text-sm text-white outline-none focus:border-violet-400/40" /> : null}
           <AnimatedSidebarGroup className="min-h-0 flex-1 px-0 py-1"><AnimatedSidebarGroupLabel className="h-8 px-2 text-[10px] font-medium uppercase tracking-[0.18em] text-neutral-500">Recent chats</AnimatedSidebarGroupLabel><AnimatedSidebarGroupContent className="min-h-0 flex-1 overflow-y-auto"><AnimatedSidebarMenu className="gap-0.5">{filtered.map((conversation) => <AnimatedSidebarMenuItem key={conversation.id} className="group/chat flex items-center"><AnimatedSidebarMenuButton icon={<Activity className="size-3.5" />} isActive={conversation.id === selectedId} onSelect={() => { if (uploadProgress.length) { setError("Wait for the current file upload to finish first."); return; } discardPendingAttachments(selectedId); abortRef.current?.abort(); setActiveId(conversation.id); setError(""); }} className="min-w-0 flex-1 font-normal"><span className="truncate">{conversation.title}</span></AnimatedSidebarMenuButton><button type="button" aria-label={`Rename ${conversation.title}`} onClick={() => void renameConversation(conversation)} className="rounded p-1 text-neutral-500 opacity-0 transition group-hover/chat:opacity-100 focus:opacity-100 hover:text-white"><Pencil className="size-3" /></button><button type="button" aria-label={`Delete ${conversation.title}`} onClick={() => void removeConversation(conversation)} className="rounded p-1 text-neutral-500 opacity-0 transition group-hover/chat:opacity-100 focus:opacity-100 hover:text-rose-300"><Trash2 className="size-3" /></button></AnimatedSidebarMenuItem>)}{!filtered.length && !conversationList.isLoading ? <li className="px-2 py-3 text-xs text-neutral-500">No conversations yet</li> : null}</AnimatedSidebarMenu></AnimatedSidebarGroupContent></AnimatedSidebarGroup>
         </AnimatedSidebarContent>
-        <AnimatedSidebarFooter className="border-t border-white/[0.08] p-3"><AnimatedSidebarMenu><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<BookOpenText className="size-4" />} onSelect={() => setPanel("policies")} className="font-normal text-neutral-300">Policy library</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<PlugZap className="size-4" />} onSelect={() => setPanel("connections")} className="font-normal text-neutral-300">MCP connections</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<Settings2 className="size-4" />} onSelect={() => setPanel("provider")} className="font-normal text-neutral-400">Model settings</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem></AnimatedSidebarMenu><div className="mt-3 flex items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2.5"><div className="grid size-8 place-items-center rounded-full bg-neutral-800 text-xs">N</div><div><p className="text-xs font-medium">Northwind demo</p><p className="text-[10px] text-neutral-500">Private browser session</p></div><ChevronDown className="ml-auto size-3.5 text-neutral-500" /></div></AnimatedSidebarFooter>
+        <AnimatedSidebarFooter className="border-t border-white/[0.08] p-3"><AnimatedSidebarMenu><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<BookOpenText className="size-4" />} onSelect={() => setPanel("policies")} className="font-normal text-neutral-300">Policy library</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<PlugZap className="size-4" />} onSelect={() => setPanel("connections")} className="font-normal text-neutral-300">MCP connections</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem><AnimatedSidebarMenuItem><AnimatedSidebarMenuButton icon={<Settings2 className="size-4" />} onSelect={() => setPanel("provider")} className="font-normal text-neutral-400">Model settings</AnimatedSidebarMenuButton></AnimatedSidebarMenuItem></AnimatedSidebarMenu><div className="mt-3 flex items-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2.5"><div className="grid size-8 place-items-center rounded-full bg-neutral-800 text-xs">N</div><div><p className="text-xs font-medium">Northwind demo</p><p className="text-[10px] text-neutral-500">Local SQLite · this browser</p></div><ChevronDown className="ml-auto size-3.5 text-neutral-500" /></div></AnimatedSidebarFooter>
         <AnimatedSidebarRail />
       </AnimatedSidebar>
       <AnimatedSidebarInset className="min-h-0 bg-[#0d0e12]">
@@ -487,7 +527,8 @@ export function ChatWorkspace() {
         <div className="shrink-0 border-t border-white/[0.08] bg-[#0d0e12] px-3 py-3 sm:px-5 sm:py-4"><div className="mx-auto max-w-3xl">
           {pendingAttachments.length || uploadProgress.length ? <div className="mb-2 flex flex-wrap gap-2">{pendingAttachments.map((file) => <div key={file.id} className="group relative flex max-w-56 items-center gap-2 overflow-hidden rounded-lg border border-white/10 bg-white/[0.035] pr-2 text-xs text-neutral-300">{file.kind === "image" ? <Image src={`/api/files/${file.id}`} alt={file.name} width={52} height={44} unoptimized className="h-11 w-13 object-cover" /> : <FileText className="ml-2 size-4 shrink-0 text-violet-300" />}<span className="truncate py-2">{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} onClick={() => { if (selectedId) void fetch(`/api/files/${file.id}?conversationId=${encodeURIComponent(selectedId)}`, { method: "DELETE" }); setPendingAttachments((current) => current.filter((item) => item.id !== file.id)); }} className="rounded p-1 text-neutral-500 hover:bg-white/10 hover:text-white"><X className="size-3.5" /></button></div>)}{uploadProgress.map((file) => <div key={file.id} className="min-w-40 rounded-lg border border-white/10 bg-white/[0.035] px-3 py-2 text-xs text-neutral-300"><div className="flex justify-between gap-3"><span className="max-w-36 truncate">{file.name}</span><span className="text-neutral-500">{file.percent}%</span></div><div className="mt-1.5 h-1 overflow-hidden rounded bg-white/10"><div className="h-full bg-violet-400 transition-[width]" style={{ width: `${file.percent}%` }} /></div></div>)}</div> : null}
           <input ref={fileInputRef} type="file" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.png,.jpg,.jpeg,.webp" className="hidden" onChange={(event) => { void attachFiles(event.target.files); event.currentTarget.value = ""; }} />
-          <PromptInput value={input} onValueChange={setInput} disabled={!workspaceSession.isSuccess || selected.isLoading || uploadProgress.length > 0} actions={[{ value: "attach", label: "Attach files", description: "PDF, DOCX, text, data, or image", icon: <Paperclip className="size-4" /> }]} onAction={() => fileInputRef.current?.click()} loading={streaming} onStop={() => abortRef.current?.abort()} onSubmit={(value) => void submit(value)} minRows={1} maxRows={6} placeholder={workspaceSession.isError ? "Workspace storage is unavailable" : "Message Recon…"} aria-label="Message Recon" />
+          <PromptInput value={input} onValueChange={setInput} disabled={!localDatabase.isSuccess || selected.isLoading || uploadProgress.length > 0} actions={[{ value: "attach", label: "Attach files", description: "PDF, DOCX, text, data, or image", icon: <Paperclip className="size-4" /> }]} onAction={() => fileInputRef.current?.click()} loading={streaming} onStop={() => abortRef.current?.abort()} onSubmit={(value) => void submit(value)} minRows={1} maxRows={6} placeholder={localDatabase.isError ? "Local SQLite storage is unavailable" : "Message Recon…"} aria-label="Message Recon" />
+          {localDatabase.isError ? <p role="alert" className="mt-2 text-center text-xs text-rose-300">Local conversation storage failed: {localDatabase.error.message}</p> : null}
           <p className="mt-2 text-center text-[10px] text-neutral-600">Recon checks policy through MCP. It does not deploy or make company changes for you.</p></div></div>
       </AnimatedSidebarInset>
     </ChatApp>

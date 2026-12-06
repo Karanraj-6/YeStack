@@ -142,7 +142,7 @@ export function geminiContents(messages: ChatCompletionMessageParam[]) {
   return { contents, systemInstruction: system.join("\n\n") };
 }
 
-function withoutGeminiToolMetadata(messages: ChatCompletionMessageParam[]): ChatCompletionMessageParam[] {
+export function openAiCompatibleMessages(messages: ChatCompletionMessageParam[]): ChatCompletionMessageParam[] {
   return messages.map((message) => {
     if (message.role !== "assistant" || !("tool_calls" in message) || !message.tool_calls) return message;
     const toolCalls = message.tool_calls.map((call) => {
@@ -172,7 +172,7 @@ function createOpenAiCompatible(selection: Extract<ProviderSelection, { provider
         model: selection.model,
         temperature: input.temperature,
         max_tokens: input.maxTokens,
-        messages: withoutGeminiToolMetadata(input.messages),
+        messages: openAiCompatibleMessages(input.messages),
         ...(input.tools.length ? { tools: input.tools, tool_choice: "auto" as const } : {}),
         stream_options: { include_usage: true },
         stream: true,
@@ -201,7 +201,7 @@ function createOpenAiCompatible(selection: Extract<ProviderSelection, { provider
         model: selection.model,
         temperature: input.temperature,
         max_tokens: input.maxTokens,
-        messages: withoutGeminiToolMetadata(input.messages),
+        messages: openAiCompatibleMessages(input.messages),
       }, input.signal ? { signal: input.signal } : undefined);
       const content = response.choices[0]?.message.content;
       return typeof content === "string" ? content : "";

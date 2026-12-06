@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
-import { extractGeminiToolCalls, geminiContents, getProvider, providerErrorMessage } from "./provider";
+import { extractGeminiToolCalls, geminiContents, getProvider, openAiCompatibleMessages, providerErrorMessage } from "./provider";
 
 test("Gemini selection builds the native Google SDK provider", () => {
   const provider = getProvider({ provider: "gemini", apiKey: "runtime-test-key", model: "gemini-2.5-flash" });
@@ -42,6 +42,27 @@ test("OpenRouter selection accepts a user-provided key and model", () => {
   const provider = getProvider({ provider: "openrouter", apiKey: "runtime-test-key", model: "openai/gpt-4o-mini" });
   assert.equal(provider.provider, "OpenRouter");
   assert.equal(provider.model, "openai/gpt-4o-mini");
+});
+
+test("OpenRouter and LiteLLM receive standard tool history without Gemini-only metadata", () => {
+  const history = [{
+    role: "assistant",
+    content: null,
+    tool_calls: [{
+      id: "call-1",
+      type: "function",
+      function: { name: "mcp_policy_search", arguments: "{\"query\":\"release\"}" },
+      extra_content: { google: { thought_signature: "gemini-private-signature" } },
+    }],
+  }, { role: "tool", tool_call_id: "call-1", name: "mcp_policy_search", content: "{\"policies\":[]}" }] as unknown as ChatCompletionMessageParam[];
+
+  for (const provider of ["openrouter", "litellm"] as const) {
+    const converted = openAiCompatibleMessages(history);
+    const call = converted[0];
+    assert.equal(call?.role, "assistant", `${provider} keeps the assistant tool-call round`);
+    assert.equal("extra_content" in (call?.role === "assistant" ? call.tool_calls?.[0] || {} : {}), false, `${provider} does not receive Gemini metadata`);
+    assert.equal(converted[1]?.role, "tool", `${provider} keeps the matching tool result`);
+  }
 });
 
 test("LiteLLM accepts a proxy URL with or without an API key", () => {

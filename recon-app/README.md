@@ -4,6 +4,8 @@
 
 The UI is a ChatGPT-style workspace built from the actual beUI Chat App registry source: Prompt Input, Message Scroller, Streaming Response, Agent Activity, Tool Approval, Tool Result, Code Block, and Citations. Zustand holds selected conversation and panel state. TanStack Query handles API data.
 
+Conversation messages, tool activity, summaries, working memory, and the compacted model transcript are stored in SQLite WASM on the user's device using OPFS. The database is scoped to the deployed website origin and this browser profile; it survives refreshes and server restarts but does not sync across devices. The API sends the active transcript to the agent for each turn. The provider key is kept in browser memory and is not stored in SQLite.
+
 ## Run locally
 
 1. Copy `.env.example` to `.env.local` if you want to override runtime limits or the MCP URL. No MongoDB URI or MCP bearer token is needed by the app.
@@ -28,7 +30,7 @@ To demonstrate a specific rule such as Friday release sign-off, add and publish 
 - `RECON_MAX_TOOL_ITERATIONS`: maximum model/tool rounds; defaults to `6`.
 - `RECON_TURN_TIMEOUT_MS`: overall assistant-turn timeout; defaults to `120000`.
 
-No model key? Recon returns a configuration error rather than a fake answer. Policy documents and versions are persisted by MCP in its MongoDB. Chat conversations, uploaded files, memories, and connection edits live in the Next.js process for this assessment build and reset when it restarts; they do not require a second database.
+No model key? Recon returns a configuration error rather than a fake answer. Policy documents and versions are persisted by MCP in its MongoDB. The chat app does not require a MongoDB URI. Browser support for OPFS and cross-origin isolation is required for local conversation storage; Recon displays an error if SQLite cannot initialize. Browser storage can be cleared by the user or removed by browser storage cleanup.
 
 ## Architecture
 
@@ -46,11 +48,11 @@ Next.js streaming route -> TypeScript agent runtime -> Gemini / OpenRouter / Lit
 - **Agent harness:** uses Google's GenAI SDK for Gemini and the OpenAI SDK for OpenRouter/LiteLLM. Recon owns the orchestration loop, context, permissions, timeouts, and cancellation; it does not use an agent framework.
 - **MCP:** uses the official TypeScript SDK and remote Streamable HTTP. The default service is the deployed Northwind MCP endpoint; additional anonymous connections can be configured in the UI. Every MCP tool is public, including policy writes and uploads. Mutating tools requested by the model still wait for user approval in Recon.
 - **Policy behavior:** ordinary questions do not retrieve policies. Company-controlled topics trigger dynamic tool discovery, policy search, and complete-version retrieval. The model receives the source text and the UI shows its citation. Failed retrieval or an empty search is never treated as permission.
-- **Files and memory:** supported file text is extracted, chunked, and retrieved only when relevant; conversation compaction preserves the transcript while keeping the prompt smaller. These app-side artifacts are temporary in this assessment build.
+- **Files and memory:** supported file text is extracted, chunked, and retrieved only when relevant. Conversation memory and the compacted transcript live in local SQLite; conversation compaction retains the original rendered messages while keeping the model context smaller. Uploaded file bytes and MCP connection edits are currently held by app server memory for this assessment build and are not durable across serverless instances.
 
 ## Limits
 
-This is an assessment prototype. The browser session is anonymous, and in-process app state is lost on restart or when multiple server instances do not share memory. Policy content remains persistent in MCP. The assistant interprets retrieved policy prose; it is not a formal rules engine and cannot cryptographically verify an approver. Recon advises; it does not deploy code.
+This is an assessment prototype. The browser session is anonymous. Local chat data is device and browser specific, and uploaded files or connection edits are not shared between serverless instances. Policy content remains persistent in MCP. The assistant interprets retrieved policy prose; it is not a formal rules engine and cannot cryptographically verify an approver. Recon advises; it does not deploy code.
 
 ## Checks
 
