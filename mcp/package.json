@@ -7,6 +7,7 @@
     "dev": "tsx src/server.ts",
     "dev:stdio": "tsx src/server.ts --stdio",
     "build": "tsc -p tsconfig.json",
+    "test": "tsx --test tests/server.test.ts",
     "start": "node dist/server.js",
     "start:stdio": "node dist/server.js --stdio"
   },

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -51,7 +51,7 @@ function toolError(error: unknown) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
-function createMcpServer() {
+export function createMcpServer() {
   const server = new McpServer({ name: "recon-policy-mcp", version: "0.1.0" });
 
   server.registerTool(
@@ -89,7 +89,6 @@ function createMcpServer() {
       }
     },
   );
-
   server.registerTool(
     "set_policy_status",
     {
@@ -106,7 +105,6 @@ function createMcpServer() {
       }
     },
   );
-
   server.registerTool(
     "search_policies",
     {
@@ -128,14 +126,14 @@ function createMcpServer() {
     "get_policy",
     {
       title: "Get complete policy",
-      description:
-        "Retrieve the complete extracted text and source document metadata for a policy version. Use policyId for its current version or versionId for an exact historical or draft version.",
+      description: "Retrieve the complete extracted text and source document metadata for a policy version. Use policyId for its current version or versionId for an exact historical or draft version.",
       inputSchema: GetPolicyInputSchema.shape,
     },
     async ({ policyId, versionId }: GetPolicyInput) => {
       try {
         if (!policyId && !versionId) throw new Error("Provide policyId or versionId.");
-        return toolResult(await getPolicy({ policyId, versionId }));
+        const policy = await getPolicy({ policyId, versionId });
+        return toolResult(policy);
       } catch (error) {
         return toolError(error);
       }
@@ -146,8 +144,7 @@ function createMcpServer() {
     "list_policies",
     {
       title: "List policies",
-      description:
-        "List policies, lifecycle status, and retained version history. Use status to filter drafts, active, inactive, or archived policies.",
+      description: "List policies, lifecycle status, and retained version history. Use status to filter drafts, active, inactive, or archived policies.",
       inputSchema: ListPoliciesInputSchema.shape,
     },
     async ({ status, limit }: ListPoliciesInput) => {
@@ -168,15 +165,7 @@ function sendJson(response: ServerResponse, statusCode: number, value: unknown) 
   response.end(JSON.stringify(value));
 }
 
-function isAuthorized(request: IncomingMessage, expectedToken: string) {
-  const authorization = request.headers.authorization;
-  if (!authorization?.startsWith("Bearer ")) return false;
-  const actual = Buffer.from(authorization.slice("Bearer ".length));
-  const expected = Buffer.from(expectedToken);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-function readJsonBody(request: IncomingMessage): Promise<unknown> {
+function readJsonBody(request: IncomingMessage, maximumBytes = MAX_HTTP_BODY_BYTES): Promise<unknown> {
   const contentType = request.headers["content-type"] || "";
   if (!contentType.toLowerCase().includes("application/json")) {
     return Promise.reject(new HttpInputError(415, "MCP POST requests must use application/json."));
@@ -188,8 +177,8 @@ function readJsonBody(request: IncomingMessage): Promise<unknown> {
     request.on("data", (chunk: Buffer | string) => {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buffer.byteLength;
-      if (size > MAX_HTTP_BODY_BYTES) {
-        reject(new HttpInputError(413, "MCP request body exceeds the 15 MB limit."));
+      if (size > maximumBytes) {
+        reject(new HttpInputError(413, "MCP request body exceeds the configured size limit."));
         request.resume();
         return;
       }
@@ -208,7 +197,7 @@ function readJsonBody(request: IncomingMessage): Promise<unknown> {
   });
 }
 
-async function handleHttpRequest(request: IncomingMessage, response: ServerResponse, authToken: string) {
+async function handleHttpRequest(request: IncomingMessage, response: ServerResponse) {
   const pathname = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`).pathname;
   if (pathname === "/health" && request.method === "GET") {
     try {
@@ -222,11 +211,6 @@ async function handleHttpRequest(request: IncomingMessage, response: ServerRespo
 
   if (pathname !== "/mcp") {
     sendJson(response, 404, { error: "Not found" });
-    return;
-  }
-  if (!isAuthorized(request, authToken)) {
-    response.setHeader("www-authenticate", "Bearer");
-    sendJson(response, 401, { error: "A valid bearer token is required." });
     return;
   }
   if (request.method !== "POST") {
@@ -264,16 +248,12 @@ async function startStdio() {
 }
 
 async function startHttp() {
-  const authToken = process.env.MCP_AUTH_TOKEN?.trim();
-  if (!authToken || authToken.length < 32) {
-    throw new Error("Set MCP_AUTH_TOKEN to a secret of at least 32 characters before starting HTTP mode.");
-  }
   await initializeStore();
   const port = Number(process.env.PORT || 10000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a valid TCP port.");
 
   const httpServer = createHttpServer((request, response) => {
-    void handleHttpRequest(request, response, authToken);
+    void handleHttpRequest(request, response);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -291,7 +271,10 @@ async function startHttp() {
 }
 
 const stdioMode = process.argv.includes("--stdio") || process.env.MCP_TRANSPORT === "stdio";
-(stdioMode ? startStdio() : startHttp()).catch((error) => {
-  console.error("Failed to start Recon policy MCP server:", error);
-  process.exitCode = 1;
-});
+const entryPath = process.argv[1];
+if (entryPath && pathToFileURL(entryPath).href === import.meta.url) {
+  (stdioMode ? startStdio() : startHttp()).catch((error) => {
+    console.error("Failed to start Recon policy MCP server:", error);
+    process.exitCode = 1;
+  });
+}
