@@ -210,6 +210,29 @@ async function removeSourceFile(fileId: string | undefined) {
   }
 }
 
+export function activateUploadedVersion(record: PolicyRecord, version: PolicyVersion, now: number) {
+  const previousVersionId = record.activeVersionId;
+  if (previousVersionId) {
+    const previous = record.versions.find((candidate) => candidate._id === previousVersionId);
+    if (previous) previous.status = "superseded";
+    for (const activation of record.activations) {
+      if (activation.versionId === previousVersionId && activation.deactivatedAt === null) activation.deactivatedAt = now;
+    }
+  }
+  version.status = "active";
+  version.publishedAt = now;
+  record.lifecycleStatus = "active";
+  record.activeVersionId = version._id;
+  record.activations.push({
+    versionId: version._id,
+    activatedAt: now,
+    deactivatedAt: null,
+    reviewer: "Anonymous MCP caller",
+    notes: "Uploaded and activated directly through add_policy.",
+  });
+  appendAudit(record, previousVersionId ? "version_uploaded_and_activated" : "created_and_activated", version._id, { previousVersionId }, "Anonymous MCP caller");
+}
+
 export async function initializeStore() {
   await getCollection();
 }
@@ -229,6 +252,9 @@ export async function closeStore() {
 export async function addPolicy(input: PreparedPolicyInput) {
   const collection = await getCollection();
   const now = Date.now();
+  if (input.extractionStatus !== "complete" || !input.content.trim()) {
+    throw new Error("The uploaded policy has no readable text and cannot be activated. Use a text-based document or paste its policy content.");
+  }
   const policyId = input.policyId || randomUUID();
   const existing = await collection.findOne({ _id: policyId });
 
@@ -238,24 +264,23 @@ export async function addPolicy(input: PreparedPolicyInput) {
 
   if (!existing) {
     const version = createVersion(input, 1, now);
+    const record: PolicyRecord = {
+      _id: policyId,
+      lifecycleStatus: "draft",
+      activeVersionId: null,
+      createdAt: now,
+      updatedAt: now,
+      versions: [version],
+      activations: [],
+      auditEvents: [],
+    };
+    activateUploadedVersion(record, version, now);
     try {
       const sourceDocument = await saveSourceFile(input, policyId, version._id);
       if (sourceDocument) version.sourceDocument = sourceDocument;
-      await collection.insertOne({
-        _id: policyId,
-        lifecycleStatus: "draft",
-        activeVersionId: null,
-        createdAt: now,
-        updatedAt: now,
-        versions: [version],
-        activations: [],
-        auditEvents: [{
-          id: randomUUID(), actor: "recon-mcp", action: "draft_created", versionId: version._id,
-          details: { versionNo: 1, title: input.title }, createdAt: now,
-        }],
-      });
+      await collection.insertOne(record);
       return {
-        policyId, versionId: version._id, versionNo: 1, status: "draft" as const,
+        policyId, versionId: version._id, versionNo: 1, status: "active" as const,
         extractionStatus: version.extractionStatus, sourceDocument: version.sourceDocument,
       };
     } catch (error) {
@@ -267,16 +292,17 @@ export async function addPolicy(input: PreparedPolicyInput) {
   const versionNo = Math.max(...existing.versions.map((version) => version.versionNo)) + 1;
   const version = createVersion(input, versionNo, now);
   const previousUpdatedAt = existing.updatedAt;
+  const activatedAt = nextTimestamp(previousUpdatedAt);
   try {
     const sourceDocument = await saveSourceFile(input, policyId, version._id);
     if (sourceDocument) version.sourceDocument = sourceDocument;
     existing.versions.push(version);
-    existing.updatedAt = nextTimestamp(previousUpdatedAt);
-    appendAudit(existing, "version_draft_created", version._id, { versionNo, title: input.title });
+    activateUploadedVersion(existing, version, activatedAt);
+    existing.updatedAt = activatedAt;
     const result = await collection.replaceOne({ _id: policyId, updatedAt: previousUpdatedAt }, existing);
     if (result.matchedCount !== 1) throw new Error("Policy changed during this update. Please retry.");
     return {
-      policyId, versionId: version._id, versionNo, status: "draft" as const,
+      policyId, versionId: version._id, versionNo, status: "active" as const,
       extractionStatus: version.extractionStatus, sourceDocument: version.sourceDocument,
     };
   } catch (error) {

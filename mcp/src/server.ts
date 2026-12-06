@@ -57,9 +57,9 @@ export function createMcpServer() {
   server.registerTool(
     "add_policy",
     {
-      title: "Add policy draft",
+      title: "Upload and activate policy",
       description:
-        "Save plain policy text or a PDF, DOCX, TXT, or Markdown file as an inactive draft. For a file, pass fileName and base64 fileBase64. The original file is kept in MongoDB GridFS and extracted text is stored with the policy version. Supplying policyId creates a new version.",
+        "Add readable policy text or upload a PDF, DOCX, TXT, or Markdown file directly as an active company policy, without a separate draft or publish step. For a file, pass fileName and base64 fileBase64. The original file is kept in MongoDB GridFS and extracted text is stored with the policy version. Supplying an existing policyId replaces its active version while preserving version history. Omit policyId for a new policy. This write requires explicit user approval in Recon.",
       inputSchema: AddPolicyInputSchema.shape,
     },
     async (input: AddPolicyInput) => {

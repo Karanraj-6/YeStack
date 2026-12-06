@@ -18,6 +18,28 @@ async function listTools() {
   }
 }
 
+async function getTools() {
+  const server = createMcpServer();
+  const client = new Client({ name: "mcp-description-test", version: "1.0.0" }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    return (await client.listTools()).tools;
+  } finally {
+    await client.close().catch(() => undefined);
+    await server.close().catch(() => undefined);
+  }
+}
+
 test("anonymous MCP discovery exposes policy upload, management, and read tools", async () => {
   assert.deepEqual(await listTools(), ["add_policy", "get_policy", "list_policies", "publish_policy", "search_policies", "set_policy_status"]);
+});
+
+test("the policy upload tool advertises direct activation and new-ID behavior", async () => {
+  const upload = (await getTools()).find((tool) => tool.name === "add_policy");
+  assert.equal(upload?.title, "Upload and activate policy");
+  assert.match(upload?.description || "", /directly as an active company policy/);
+  assert.match(upload?.description || "", /Omit policyId for a new policy/);
+  assert.equal(upload?.inputSchema.properties && "policyId" in upload.inputSchema.properties, true);
 });

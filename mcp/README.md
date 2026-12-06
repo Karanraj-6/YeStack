@@ -47,11 +47,11 @@ For a local stdio MCP client, configure it to run `node` with `C:\Users\karan\De
 
 | Tool | Purpose |
 |---|---|
-| `add_policy` | Save plain text or a PDF, DOCX, TXT, or Markdown file as an inactive draft. Supplying an existing `policyId` creates a new version without overwriting history. |
-| `publish_policy` | Publish a reviewed, readable draft so searches can use it. Previous versions remain in history. |
+| `add_policy` | Add readable plain text or a PDF, DOCX, TXT, or Markdown file directly as an active policy. Supplying an existing `policyId` activates a new version while preserving prior history. |
+| `publish_policy` | Publish a readable draft created by an older version of the service. Previous versions remain in history. |
 | `set_policy_status` | Deactivate, reactivate, or archive a policy while preserving its versions and audit history. |
 | `search_policies` | Search active policy versions and return relevant excerpts and version IDs. |
 | `get_policy` | Retrieve complete policy text and source metadata for current, historical, draft, or superseded versions. |
 | `list_policies` | List policies, lifecycle status, and version history. |
 
-For an uploaded document, `add_policy` accepts `fileName`, `mimeType`, and base64 `fileBase64`. The original file is retained in MongoDB GridFS; extracted text and version metadata are stored in the MongoDB `policies` collection. Uploads are limited to 10 MB. Scanned PDFs with no selectable text are retained as drafts with an extraction error; OCR is not included. Text may instead be sent directly in `content`.
+For an uploaded document, `add_policy` accepts `fileName`, `mimeType`, and base64 `fileBase64`. The original file is retained in MongoDB GridFS; extracted text and version metadata are stored in the MongoDB `policies` collection. Uploads are limited to 10 MB. Documents with no readable extracted text are rejected instead of being activated; OCR is not included. Text may instead be sent directly in `content`.

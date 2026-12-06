@@ -8,7 +8,7 @@ export const AddPolicyInputSchema = z.object({
   fileName: z.string().trim().min(1).max(255).optional(),
   mimeType: z.string().trim().min(3).max(150).optional(),
   fileBase64: z.string().min(8).max(14_000_000).optional(),
-  policyId: z.string().trim().min(3).max(100).optional(),
+  policyId: z.string().trim().min(3).max(100).optional().describe("Only provide an existing, non-archived policy ID when activating a new version. Omit this for a new policy; the server generates its ID."),
 }).strict().superRefine((input, context) => {
   const hasText = Boolean(input.content);
   const hasFile = Boolean(input.fileBase64);
