@@ -81,6 +81,28 @@ function openAiMessageParts(content: unknown): Part[] {
 
 type GeminiToolMetadata = { extra_content?: { google?: { thought_signature?: string } } };
 
+function isLegacyPolicyLookupCall(call: { function: { name: string } } & GeminiToolMetadata) {
+  return !call.extra_content?.google?.thought_signature
+    && /(?:policy|policies)/i.test(call.function.name)
+    && /(?:search|get|read|fetch|retrieve|lookup)/i.test(call.function.name);
+}
+
+export function removeLegacyGeminiPolicyLookupExchanges(messages: ChatCompletionMessageParam[]) {
+  const legacyCallIds = new Set<string>();
+  const withoutCalls = messages.flatMap((message) => {
+    if (message.role !== "assistant" || !("tool_calls" in message) || !message.tool_calls) return [message];
+    const retainedCalls = message.tool_calls.filter((call) => {
+      if (call.type !== "function" || !isLegacyPolicyLookupCall(call as typeof call & GeminiToolMetadata)) return true;
+      legacyCallIds.add(call.id);
+      return false;
+    });
+    if (retainedCalls.length) return [{ ...message, tool_calls: retainedCalls } as ChatCompletionMessageParam];
+    if (message.content) return [{ ...message, tool_calls: undefined } as ChatCompletionMessageParam];
+    return [];
+  });
+  return withoutCalls.filter((message) => message.role !== "tool" || !legacyCallIds.has(message.tool_call_id));
+}
+
 export function extractGeminiToolCalls(parts: Part[]): ToolCall[] {
   return parts.flatMap((part, index) => {
     const functionCall = part.functionCall;
@@ -99,7 +121,7 @@ export function geminiContents(messages: ChatCompletionMessageParam[]) {
   const contents: Content[] = [];
   const functionNames = new Map<string, string>();
 
-  for (const message of messages) {
+  for (const message of removeLegacyGeminiPolicyLookupExchanges(messages)) {
     if (message.role === "system" || message.role === "developer") {
       if (typeof message.content === "string") system.push(message.content);
       continue;

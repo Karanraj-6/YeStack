@@ -23,7 +23,7 @@ import {
   resultText,
   type LiveMcpTool,
 } from "@/lib/server/mcp/client";
-import { getProvider, RECON_SYSTEM_PROMPT, type ProviderSelection } from "@/lib/llm/provider";
+import { getProvider, removeLegacyGeminiPolicyLookupExchanges, RECON_SYSTEM_PROMPT, type ProviderSelection } from "@/lib/llm/provider";
 import { compactConversation } from "./compaction";
 import { buildContext, policyContextText } from "./context";
 import { findPolicyGetTool, findPolicySearchTool, needsAttachmentLookup, needsCompanyPolicyLookup } from "./policy-intent";
@@ -220,13 +220,6 @@ async function retrievePolicyEvidence(input: {
     const searchCitation = policyCitations(searchTool.name, searchResult);
     input.citations.push(...searchCitation);
     input.emit({ type: "tool_result", activity });
-    const syntheticId = randomUUID();
-    input.conversation.transcript.push({
-      role: "assistant",
-      content: null,
-      tool_calls: [{ id: syntheticId, type: "function", function: { name: searchTool.id, arguments: JSON.stringify(searchArgs) } }],
-    });
-    input.conversation.transcript.push({ role: "tool", tool_call_id: syntheticId, content: resultText(searchResult) });
     if (searchResult.isError) return { evidence: [] as PolicyEvidence[], failed: true, noMatches: false };
   } catch (error) {
     const activity = { ...toolActivity(searchTool, searchCallId, "error", searchArgs), output: toolErrorText(error), durationMs: Date.now() - startedAt } satisfies ToolActivity;
@@ -263,13 +256,6 @@ async function retrievePolicyEvidence(input: {
       const details = result.structuredContent;
       const evidence = result.isError ? null : policyDocument(details);
       if (evidence) input.citations.push(evidence.citation);
-      const syntheticId = randomUUID();
-      input.conversation.transcript.push({
-        role: "assistant",
-        content: null,
-        tool_calls: [{ id: syntheticId, type: "function", function: { name: getTool.id, arguments: JSON.stringify(args) } }],
-      });
-      input.conversation.transcript.push({ role: "tool", tool_call_id: syntheticId, content: resultText(result) });
       await persist(input.sessionId, input.conversationId, input.conversation);
       return evidence;
     } catch (error) {
@@ -308,6 +294,10 @@ export async function runAgent(input: {
   const executedMutationKeys = new Set<string>();
 
   try {
+    if (input.providerSelection.provider === "gemini") {
+      input.conversation.transcript = removeLegacyGeminiPolicyLookupExchanges(input.conversation.transcript);
+      await persist(input.sessionId, input.conversationId, input.conversation);
+    }
     await compactConversation({ modelClient, conversation: input.conversation, signal });
     let policyContext = "";
     let policyLookupFailed = false;

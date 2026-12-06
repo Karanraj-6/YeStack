@@ -32,6 +32,22 @@ test("Gemini function-call thought signatures survive provider normalization", (
   assert.equal(normalized.contents[0]?.parts?.[0]?.thoughtSignature, signature);
 });
 
+test("Gemini omits legacy unsigned policy-prefetch records from history", () => {
+  const converted = geminiContents([
+    { role: "user", content: "what are available policies" },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "legacy-prefetch", type: "function", function: { name: "mcp_policy_search_policies", arguments: JSON.stringify({ query: "policies" }) } }],
+    },
+    { role: "tool", tool_call_id: "legacy-prefetch", name: "mcp_policy_search_policies", content: JSON.stringify({ policies: [] }) },
+  ] as unknown as ChatCompletionMessageParam[]);
+
+  assert.equal(converted.contents.length, 1);
+  assert.equal(converted.contents[0]?.role, "user");
+  assert.equal(converted.contents[0]?.parts?.[0]?.text, "what are available policies");
+});
+
 test("provider errors unwrap nested JSON into readable messages", () => {
   const inner = JSON.stringify({ error: { message: "Function call is missing a thought signature." } });
   const error = new Error(JSON.stringify({ error: { message: inner } }));
