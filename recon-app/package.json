@@ -10,7 +10,7 @@
     "start": "next start",
     "lint": "eslint src/app src/lib src/components/recon",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/agent/policy-intent.test.ts src/lib/agent/context.test.ts src/lib/agent/native-file-tools.test.ts src/lib/server/mcp/client.test.ts src/lib/server/mcp/connections.test.ts src/lib/llm/provider.test.ts"
+    "test": "tsx --test src/lib/agent/policy-intent.test.ts src/lib/agent/context.test.ts src/lib/agent/approval-flow.test.ts src/lib/agent/native-file-tools.test.ts src/lib/server/mcp/client.test.ts src/lib/server/mcp/connections.test.ts src/lib/llm/provider.test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

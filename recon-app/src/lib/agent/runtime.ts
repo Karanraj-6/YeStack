@@ -1,17 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type {
   ChatCompletionMessageParam,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
 import {
-  addPendingApproval,
-  getPendingApproval,
-  resolvePendingApproval,
   updateConversation,
   type ChatMessage,
   type Citation,
   type ConversationRecord,
-  type PendingToolApproval,
   type ToolActivity,
 } from "@/lib/server/conversations";
 import { getMcpConnectionConfigs, type McpConnectionConfig } from "@/lib/server/mcp/connections";
@@ -26,10 +22,11 @@ import {
 import { getProvider, removeLegacyGeminiPolicyLookupExchanges, RECON_SYSTEM_PROMPT, type ProviderSelection } from "@/lib/llm/provider";
 import { compactConversation } from "./compaction";
 import { buildContext, policyContextText } from "./context";
-import { findPolicyGetTool, findPolicySearchTool, needsAttachmentLookup, needsCompanyPolicyLookup } from "./policy-intent";
+import { findPolicyGetTool, findPolicySearchTool, isPolicyAuthoringRequest, needsAttachmentLookup, needsCompanyPolicyLookup, policySearchQuery } from "./policy-intent";
 import { createNativeFileTools, executeNativeFileTool, type NativeFileTool } from "./native-file-tools";
 import { createNativeMemoryTools, executeNativeMemoryTool, type NativeMemoryTool } from "./native-memory-tools";
 import { findRelevantWorkspaceMemories } from "@/lib/server/memory";
+import { completedMutationKeys, mutationKey, unresolvedToolCalls } from "./approval-flow";
 
 export type AgentEvent = Record<string, unknown> & { type: string };
 type Emit = (event: AgentEvent) => void;
@@ -108,38 +105,6 @@ function toolErrorText(error: unknown) {
   return error instanceof Error ? error.message : "The MCP tool failed.";
 }
 
-function abortableDelay(milliseconds: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) return reject(signal.reason || new DOMException("Generation stopped.", "AbortError"));
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, milliseconds);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason || new DOMException("Generation stopped.", "AbortError"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function awaitToolApproval(
-  sessionId: string,
-  conversationId: string,
-  approvalId: string,
-  signal: AbortSignal,
-) {
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline) {
-    if (signal.aborted) throw new DOMException("Generation stopped.", "AbortError");
-    const approval = await getPendingApproval(sessionId, conversationId, approvalId);
-    if (approval?.status === "approved") return true;
-    if (approval?.status === "denied") return false;
-    await abortableDelay(450, signal);
-  }
-  return false;
-}
-
 function toolActivity(tool: AgentTool | LiveMcpTool, callId: string, status: ToolActivity["status"], input?: unknown): ToolActivity {
   const connectionName = "connectionName" in tool ? tool.connectionName : "Recon";
   return {
@@ -150,12 +115,6 @@ function toolActivity(tool: AgentTool | LiveMcpTool, callId: string, status: Too
     ...(tool.approvalRequired ? { approvalId: callId } : {}),
     ...(input === undefined ? {} : { input }),
   };
-}
-
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, item]) => [key, stableValue(item)]));
 }
 
 async function persist(sessionId: string, conversationId: string, conversation: ConversationRecord) {
@@ -209,7 +168,8 @@ async function retrievePolicyEvidence(input: {
 
   input.emit({ type: "activity", label: "Searching connected company policies for this request." });
   const searchCallId = randomUUID();
-  const searchArgs = { query: input.conversation.messages.at(-1)?.content || "", limit: 6 };
+  const latestUserMessage = [...input.conversation.messages].reverse().find((message) => message.role === "user");
+  const searchArgs = { query: policySearchQuery(latestUserMessage?.content || ""), limit: 6 };
   input.emit({ type: "tool_start", callId: searchCallId, tool: searchTool.id, title: `${searchTool.connectionName} · ${searchTool.title}`, input: searchArgs });
   const startedAt = Date.now();
   let searchResult;
@@ -278,6 +238,7 @@ export async function runAgent(input: {
   providerSelection: ProviderSelection;
   signal: AbortSignal;
   emit: Emit;
+  approvalDecisions?: Array<{ callId: string; approved: boolean }>;
 }) {
   const turnController = new AbortController();
   const timeout = setTimeout(() => turnController.abort(new DOMException("The assistant turn timed out.", "TimeoutError")), TOTAL_TURN_MS);
@@ -286,19 +247,20 @@ export async function runAgent(input: {
   const { model, provider } = modelClient;
   input.emit({ type: "message_started", provider, model });
   const configs = await getMcpConnectionConfigs(input.sessionId);
-  const policyRequested = needsCompanyPolicyLookup(input.conversation.messages.at(-1)?.content || "");
+  const latestUserMessage = [...input.conversation.messages].reverse().find((message) => message.role === "user");
+  const policyRequested = needsCompanyPolicyLookup(latestUserMessage?.content || "") && !isPolicyAuthoringRequest(latestUserMessage?.content || "");
   const { tools, clients } = await discoverTools(configs, signal, input.emit, policyRequested);
-  const activities: ToolActivity[] = [];
-  const citations: Citation[] = [];
+  const activities: ToolActivity[] = [...(input.assistantMessage.activities || [])];
+  const citations: Citation[] = [...(input.assistantMessage.citations || [])];
   const seenToolCallIds = new Set<string>();
-  const executedMutationKeys = new Set<string>();
+  const executedMutationKeys = completedMutationKeys(input.conversation.transcript, activities);
 
   try {
     if (input.providerSelection.provider === "gemini") {
       input.conversation.transcript = removeLegacyGeminiPolicyLookupExchanges(input.conversation.transcript);
       await persist(input.sessionId, input.conversationId, input.conversation);
     }
-    await compactConversation({ modelClient, conversation: input.conversation, signal });
+    if (!input.approvalDecisions) await compactConversation({ modelClient, conversation: input.conversation, signal });
     let policyContext = "";
     let policyLookupFailed = false;
     let policyLookupNoMatch = false;
@@ -357,10 +319,72 @@ export async function runAgent(input: {
     const longTermMemory = await findRelevantWorkspaceMemories(input.sessionId, latestUser?.content || "");
     if (longTermMemory.length) input.emit({ type: "activity", label: `Loaded ${longTermMemory.length} relevant saved preference${longTermMemory.length === 1 ? "" : "s"}.` });
     const modelTools = openAiTools(agentTools);
-    let promptTokens = 0;
-    let completionTokens = 0;
+    let promptTokens = input.assistantMessage.usage?.promptTokens || 0;
+    let completionTokens = input.assistantMessage.usage?.completionTokens || 0;
     let finalText = "";
     let completed = false;
+
+    if (input.approvalDecisions) {
+      const decisions = new Map(input.approvalDecisions.map((decision) => [decision.callId, decision.approved]));
+      const openCalls = unresolvedToolCalls(input.conversation.transcript);
+      if (!openCalls.length || decisions.size !== input.approvalDecisions.length || openCalls.length !== decisions.size || openCalls.some((call) => !decisions.has(call.id))) {
+        throw new Error("This tool approval is no longer pending. Start the action again if you still want Recon to perform it.");
+      }
+
+      for (const call of openCalls) {
+        if (call.type !== "function") throw new Error("The pending tool request is invalid.");
+        const tool = agentTools.find((candidate) => candidate.id === call.function.name);
+        if (!tool?.approvalRequired) throw new Error("This tool is not currently available for an approved write.");
+        const args = jsonToolArguments(call.function.arguments);
+        const pendingActivity = activities.find((item) => item.id === call.id && item.approvalId === call.id && item.status === "pending");
+        if (!pendingActivity || mutationKey(tool.id, pendingActivity.input) !== mutationKey(tool.id, args)) {
+          throw new Error("The pending tool details changed. Start the request again so you can review the exact arguments.");
+        }
+        const decisionActivity = toolActivity(tool, call.id, decisions.get(call.id) ? "running" : "denied", args);
+        input.emit({ type: "tool_start", callId: call.id, tool: tool.id, title: decisionActivity.title, input: args, approvalId: call.id });
+        const started = Date.now();
+        let resultTextValue: string;
+        let activity: ToolActivity;
+        if (!decisions.get(call.id)) {
+          resultTextValue = JSON.stringify({ error: "The user denied this tool call. Do not retry it." });
+          activity = { ...decisionActivity, status: "denied", output: "The user denied this tool call.", durationMs: 0 };
+        } else {
+          const key = mutationKey(tool.id, args);
+          if (executedMutationKeys.has(key)) {
+            resultTextValue = JSON.stringify({ error: "This same mutating operation already ran during the current turn; the duplicate was not executed." });
+            activity = { ...decisionActivity, status: "denied", output: "Duplicate mutating operation was not executed.", durationMs: 0 };
+          } else {
+            executedMutationKeys.add(key);
+            try {
+              const result = tool.source === "mcp"
+                ? await executeMcpTool(tool.liveTool, args, signal)
+                : tool.id === "recon_native_remember_for_future"
+                  ? await executeNativeMemoryTool({ id: tool.id, args, sessionId: input.sessionId, conversationId: input.conversationId })
+                  : await executeNativeFileTool({ id: tool.id, args, sessionId: input.sessionId, conversationId: input.conversationId });
+              resultTextValue = resultText(result);
+              activity = {
+                ...decisionActivity,
+                status: result.isError ? "error" : "success",
+                output: resultTextValue.slice(0, 5000),
+                durationMs: Date.now() - started,
+              };
+              citations.push(...policyCitations(tool.name, result));
+            } catch (error) {
+              const message = toolErrorText(error);
+              resultTextValue = JSON.stringify({ error: message });
+              activity = { ...decisionActivity, status: "error", output: message, durationMs: Date.now() - started };
+            }
+          }
+        }
+        const existingActivityIndex = activities.findIndex((item) => item.id === call.id);
+        if (existingActivityIndex >= 0) activities[existingActivityIndex] = activity;
+        else activities.push(activity);
+        input.emit({ type: "tool_result", activity });
+        input.conversation.transcript.push({ role: "tool", tool_call_id: call.id, content: resultTextValue });
+      }
+      await persist(input.sessionId, input.conversationId, input.conversation);
+      await compactConversation({ modelClient, conversation: input.conversation, signal });
+    }
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       if (signal.aborted) throw signal.reason || new DOMException("Generation stopped.", "AbortError");
@@ -390,6 +414,7 @@ export async function runAgent(input: {
         }
         if (chunk.toolCalls) calls = chunk.toolCalls;
       }
+      input.assistantMessage.content = `${input.assistantMessage.content || ""}${roundText}`;
       const assistantTurn: ChatCompletionMessageParam = calls.length
         ? {
             role: "assistant",
@@ -405,7 +430,7 @@ export async function runAgent(input: {
       input.conversation.transcript.push(assistantTurn);
       await persist(input.sessionId, input.conversationId, input.conversation);
       if (!calls.length) {
-        finalText = roundText;
+        finalText = input.assistantMessage.content;
         completed = true;
         break;
       }
@@ -433,10 +458,8 @@ export async function runAgent(input: {
           results.set(call.id, JSON.stringify({ error: toolErrorText(error) }));
           return;
         }
-        const mutationKey = tool.approvalRequired
-          ? createHash("sha256").update(`${tool.id}\n${JSON.stringify(stableValue(args))}`).digest("hex")
-          : null;
-        if (mutationKey && executedMutationKeys.has(mutationKey)) {
+        const key = tool.approvalRequired ? mutationKey(tool.id, args) : null;
+        if (key && executedMutationKeys.has(key)) {
           results.set(call.id, JSON.stringify({ error: "This same mutating operation already ran during the current turn; the duplicate was not executed." }));
           return;
         }
@@ -444,40 +467,7 @@ export async function runAgent(input: {
         const initial = toolActivity(tool, call.id, tool.approvalRequired ? "pending" : "running", args);
         activities.push(initial);
         input.emit({ type: tool.approvalRequired ? "approval_required" : "tool_start", callId: call.id, tool: tool.id, title: initial.title, input: args });
-        if (tool.approvalRequired) {
-          const pending: PendingToolApproval = {
-            id: call.id,
-            toolId: tool.id,
-            toolName: tool.title,
-            title: initial.title,
-            input: args,
-            status: "pending",
-            createdAt: Date.now(),
-          };
-          await addPendingApproval(input.sessionId, input.conversationId, pending);
-          let approved = false;
-          try {
-            approved = await awaitToolApproval(input.sessionId, input.conversationId, call.id, signal);
-          } catch {
-            await resolvePendingApproval(input.sessionId, input.conversationId, call.id, false);
-            const activity = { ...initial, status: "denied" as const, output: "Generation stopped before approval; the tool was not executed.", durationMs: Date.now() - started };
-            activities[activities.findIndex((item) => item.id === call.id)] = activity;
-            input.emit({ type: "tool_result", activity });
-            results.set(call.id, JSON.stringify({ error: "Generation stopped before the tool approval was completed." }));
-            return;
-          }
-          if (!approved) {
-            const activity = { ...initial, status: "denied" as const, output: "The user did not approve this tool call.", durationMs: Date.now() - started };
-            activities[activities.findIndex((item) => item.id === call.id)] = activity;
-            input.emit({ type: "tool_result", activity });
-            results.set(call.id, JSON.stringify({ error: "The user denied this tool call or its approval timed out. Do not retry it." }));
-            return;
-          }
-          const running = { ...initial, status: "running" as const };
-          activities[activities.findIndex((item) => item.id === call.id)] = running;
-          input.emit({ type: "tool_start", callId: call.id, tool: tool.id, title: initial.title, input: args, ...(tool.approvalRequired ? { approvalId: call.id } : {}) });
-        }
-        if (mutationKey) executedMutationKeys.add(mutationKey);
+        if (key) executedMutationKeys.add(key);
         try {
           const result = tool.source === "mcp"
             ? await executeMcpTool(tool.liveTool, args, signal)
@@ -504,13 +494,55 @@ export async function runAgent(input: {
         }
       };
 
-      const readOnly = resolvedCalls.filter(({ tool }) => tool && !tool.approvalRequired);
-      const writes = resolvedCalls.filter(({ tool }) => !tool || tool.approvalRequired);
-      await Promise.all(readOnly.map(({ call, tool }) => runCall(call, tool)));
-      for (const { call, tool } of writes) await runCall(call, tool);
-      for (const call of calls) {
-        input.conversation.transcript.push({ role: "tool", tool_call_id: call.id, content: results.get(call.id) || JSON.stringify({ error: "The tool did not return a result." }) });
+      const approvalCalls = resolvedCalls.filter(({ tool }) => tool?.approvalRequired);
+      if (approvalCalls.length) {
+        const immediateCalls = resolvedCalls.filter(({ tool }) => !tool?.approvalRequired);
+        await Promise.all(immediateCalls.map(({ call, tool }) => runCall(call, tool)));
+        const pendingApprovalCalls: typeof approvalCalls = [];
+        for (const { call, tool } of approvalCalls) {
+          let args: unknown;
+          try {
+            args = jsonToolArguments(call.arguments);
+          } catch (error) {
+            results.set(call.id, JSON.stringify({ error: toolErrorText(error) }));
+            continue;
+          }
+          const key = mutationKey(tool!.id, args);
+          if (executedMutationKeys.has(key)) {
+            const activity = { ...toolActivity(tool!, call.id, "denied", args), output: "Duplicate mutating operation was not executed.", durationMs: 0 } satisfies ToolActivity;
+            activities.push(activity);
+            input.emit({ type: "tool_result", activity });
+            results.set(call.id, JSON.stringify({ error: "This same mutating operation already ran during the current turn; the duplicate was not executed." }));
+            continue;
+          }
+          const activity = toolActivity(tool!, call.id, "pending", args);
+          activities.push(activity);
+          pendingApprovalCalls.push({ call, tool });
+          input.emit({ type: "approval_required", callId: call.id, approvalId: call.id, tool: tool!.id, title: activity.title, input: args });
+        }
+        for (const { call } of immediateCalls) {
+          input.conversation.transcript.push({ role: "tool", tool_call_id: call.id, content: results.get(call.id) || JSON.stringify({ error: "The tool did not return a result." }) });
+        }
+        for (const { call } of approvalCalls) {
+          if (results.has(call.id)) input.conversation.transcript.push({ role: "tool", tool_call_id: call.id, content: results.get(call.id)! });
+        }
+        await persist(input.sessionId, input.conversationId, input.conversation);
+        if (!pendingApprovalCalls.length) continue;
+        input.assistantMessage.activities = activities;
+        input.assistantMessage.citations = [...new Map(citations.map((citation) => [citation.versionId, citation])).values()];
+        input.assistantMessage.model = `${provider} / ${model}`;
+        if (promptTokens || completionTokens) input.assistantMessage.usage = { promptTokens, completionTokens };
+        input.assistantMessage.createdAt = Date.now();
+        const existingMessageIndex = input.conversation.messages.findIndex((message) => message.id === input.assistantMessage.id);
+        if (existingMessageIndex >= 0) input.conversation.messages[existingMessageIndex] = input.assistantMessage;
+        else input.conversation.messages.push(input.assistantMessage);
+        await persist(input.sessionId, input.conversationId, input.conversation);
+        input.emit({ type: "approval_waiting", callIds: pendingApprovalCalls.map(({ call }) => call.id), messageId: input.assistantMessage.id });
+        return { status: "approval_required" as const };
       }
+
+      await Promise.all(resolvedCalls.map(({ call, tool }) => runCall(call, tool)));
+      for (const call of calls) input.conversation.transcript.push({ role: "tool", tool_call_id: call.id, content: results.get(call.id) || JSON.stringify({ error: "The tool did not return a result." }) });
       await persist(input.sessionId, input.conversationId, input.conversation);
     }
 
@@ -522,7 +554,9 @@ export async function runAgent(input: {
     input.assistantMessage.model = `${provider} / ${model}`;
     if (promptTokens || completionTokens) input.assistantMessage.usage = { promptTokens, completionTokens };
     input.assistantMessage.createdAt = Date.now();
-    input.conversation.messages.push(input.assistantMessage);
+    const existingMessageIndex = input.conversation.messages.findIndex((message) => message.id === input.assistantMessage.id);
+    if (existingMessageIndex >= 0) input.conversation.messages[existingMessageIndex] = input.assistantMessage;
+    else input.conversation.messages.push(input.assistantMessage);
     input.conversation.workingMemory.objective = [...input.conversation.messages].reverse().find((message) => message.role === "user")?.content || input.conversation.workingMemory.objective;
     input.conversation.workingMemory.policyReferences = [...new Map([
       ...input.conversation.workingMemory.policyReferences,
@@ -537,4 +571,5 @@ export async function runAgent(input: {
       await transport.close().catch(() => undefined);
     }));
   }
+  return { status: "completed" as const };
 }

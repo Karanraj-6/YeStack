@@ -49,14 +49,33 @@ const AgentStateSchema = z.object({
   transcript: z.array(TranscriptMessageSchema).max(500),
 }).strict();
 
+const ResumeApprovalSchema = z.object({
+  assistantMessageId: z.string().uuid(),
+  decisions: z.array(z.object({ callId: z.string().min(1).max(256), approved: z.boolean() }).strict()).min(1).max(32),
+  previousContent: z.string().max(20_000),
+  previousActivities: z.array(z.object({
+    id: z.string().max(256), name: z.string().max(256), title: z.string().max(1_000),
+    status: z.enum(["running", "pending", "success", "error", "denied"]),
+    input: z.unknown().optional(), output: z.string().max(10_000).optional(), durationMs: z.number().nonnegative().optional(), approvalId: z.string().max(256).optional(),
+  }).strict()).max(100),
+  previousCitations: z.array(z.object({
+    policyId: z.string().max(256), versionId: z.string().max(256), version: z.number().optional(), title: z.string().max(1_000), excerpt: z.string().max(8_000).optional(),
+  }).strict()).max(100),
+  previousUsage: z.object({ promptTokens: z.number().nonnegative(), completionTokens: z.number().nonnegative() }).strict().optional(),
+}).strict();
+
 const RequestSchema = z.object({
   conversationId: z.string().uuid().nullable().optional(),
-  message: z.string().trim().min(1).max(20_000),
-  history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(20_000) }).strict()).max(30).optional(),
+  message: z.string().trim().min(1).max(20_000).optional(),
+  history: z.array(z.object({ id: z.string().uuid().optional(), role: z.enum(["user", "assistant"]), content: z.string().max(20_000) }).strict()).max(30).optional(),
   agentState: AgentStateSchema.optional(),
+  resumeApproval: ResumeApprovalSchema.optional(),
   attachmentIds: z.array(z.string().min(1)).max(8).optional(),
   provider: ProviderRequestSchema,
-}).strict();
+}).strict().superRefine((body, context) => {
+  if (Boolean(body.message) === Boolean(body.resumeApproval)) context.addIssue({ code: "custom", message: "Send either a new message or an approval decision." });
+  if (body.resumeApproval && (!body.conversationId || !body.agentState || !body.history)) context.addIssue({ code: "custom", message: "Resuming a tool approval requires its conversation state and history." });
+});
 
 function jsonError(message: string, status: number) {
   return NextResponse.json({ error: message }, { status });
@@ -78,6 +97,8 @@ export async function POST(request: Request) {
   }
 
   try {
+    const isResume = Boolean(body.resumeApproval);
+    const userText = body.message || "";
     const sessionId = await getWorkspaceSession();
     let conversation = body.conversationId ? await getConversation(sessionId, body.conversationId) : null;
     if (!conversation) {
@@ -87,7 +108,7 @@ export async function POST(request: Request) {
       const history = body.history || [];
       conversation.transcript = history.map(({ role, content }) => ({ role, content }));
       conversation.messages = history.map(({ role, content }, index) => ({
-        id: randomUUID(),
+        id: body.history?.[index]?.id || randomUUID(),
         role,
         content,
         createdAt: Date.now() - (history.length - index),
@@ -96,7 +117,7 @@ export async function POST(request: Request) {
       if (firstUserMessage) conversation.title = firstUserMessage.replace(/\s+/g, " ").slice(0, 72) || "New chat";
     }
     if (body.history) {
-      conversation.messages = body.history.map(({ role, content }, index) => ({ id: randomUUID(), role, content, createdAt: Date.now() - (body.history!.length - index) }));
+      conversation.messages = body.history.map(({ id: messageId, role, content }, index) => ({ id: messageId || randomUUID(), role, content, createdAt: Date.now() - (body.history!.length - index) }));
     }
     if (body.agentState) {
       conversation.summary = body.agentState.summary;
@@ -106,22 +127,24 @@ export async function POST(request: Request) {
     }
     const id = conversation._id;
 
-    const attachmentIds = body.attachmentIds || [];
+    const attachmentIds = isResume ? [] : body.attachmentIds || [];
     const attachments = attachmentIds.length ? await getAttachments(sessionId, id, attachmentIds) : [];
     if (attachments.length !== new Set(attachmentIds).size) return jsonError("One or more attachments are missing or belong to another conversation.", 400);
 
-    const userMessage: ChatMessage = {
-      id: randomUUID(),
-      role: "user",
-      content: body.message,
-      createdAt: Date.now(),
-      ...(attachments.length ? { attachments: attachments.map((file) => ({ id: file._id.toString(), name: file.name, mimeType: file.mimeType, kind: file.kind, size: file.byteLength })) } : {}),
-    };
-    conversation.messages.push(userMessage);
-    const transcriptText = attachments.length ? `${body.message}\n\nAttached files: ${attachments.map((file) => file.name).join(", ")}` : body.message;
-    conversation.transcript.push({ role: "user", content: transcriptText });
-    if (conversation.messages.filter((message) => message.role === "user").length === 1) {
-      conversation.title = body.message.replace(/\s+/g, " ").slice(0, 72) || "New chat";
+    if (body.message) {
+      const userMessage: ChatMessage = {
+        id: randomUUID(),
+        role: "user",
+        content: userText,
+        createdAt: Date.now(),
+        ...(attachments.length ? { attachments: attachments.map((file) => ({ id: file._id.toString(), name: file.name, mimeType: file.mimeType, kind: file.kind, size: file.byteLength })) } : {}),
+      };
+      conversation.messages.push(userMessage);
+      const transcriptText = attachments.length ? `${userText}\n\nAttached files: ${attachments.map((file) => file.name).join(", ")}` : userText;
+      conversation.transcript.push({ role: "user", content: transcriptText });
+      if (conversation.messages.filter((message) => message.role === "user").length === 1) {
+        conversation.title = userText.replace(/\s+/g, " ").slice(0, 72) || "New chat";
+      }
     }
     await updateConversation(sessionId, id, {
       title: conversation.title,
@@ -133,12 +156,13 @@ export async function POST(request: Request) {
     });
 
     const assistantMessage: ChatMessage = {
-      id: randomUUID(),
+      id: body.resumeApproval?.assistantMessageId || randomUUID(),
       role: "assistant",
-      content: "",
+      content: body.resumeApproval?.previousContent || "",
       createdAt: Date.now(),
-      activities: [],
-      citations: [],
+      activities: body.resumeApproval?.previousActivities || [],
+      citations: body.resumeApproval?.previousCitations || [],
+      ...(body.resumeApproval?.previousUsage ? { usage: body.resumeApproval.previousUsage } : {}),
     };
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -155,7 +179,7 @@ export async function POST(request: Request) {
         void (async () => {
           send({ type: "conversation", conversationId: id, title: conversation.title, model: modelLabel });
           try {
-            await runAgent({
+            const result = await runAgent({
               sessionId,
               conversationId: id,
               conversation,
@@ -163,7 +187,9 @@ export async function POST(request: Request) {
               providerSelection: body.provider as ProviderSelection,
               signal: request.signal,
               emit: send,
+              ...(body.resumeApproval ? { approvalDecisions: body.resumeApproval.decisions } : {}),
             });
+            if (result.status === "approval_required") send({ type: "approval_waiting", messageId: assistantMessage.id });
           } catch (error) {
             const message = providerErrorMessage(error);
             if (!conversation.messages.some((item) => item.id === assistantMessage.id)) {

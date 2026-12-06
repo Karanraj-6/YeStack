@@ -62,6 +62,37 @@ async function readJson<T>(response: Response): Promise<T> {
   return data;
 }
 
+async function readChatEvents(response: Response, onEvent: (event: Record<string, unknown>) => void) {
+  if (!response.ok || !response.body) {
+    const failure = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(failure.error || `Chat request failed (${response.status}).`);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const consume = () => {
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary >= 0) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const data = block.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
+      if (data) {
+        try { onEvent(JSON.parse(data) as Record<string, unknown>); }
+        catch { /* Ignore malformed stream events. */ }
+      }
+      boundary = buffer.indexOf("\n\n");
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    consume();
+  }
+  buffer += decoder.decode();
+  consume();
+}
+
 function MarkdownBody({ text, streaming }: { text: string; streaming: boolean }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
     code({ className, children, ...props }) {
@@ -94,21 +125,20 @@ function approvalParameters(value: unknown) {
   return Object.entries(value as Record<string, unknown>).map(([key, item]) => ({ id: key, label: key, value: typeof item === "string" ? item : JSON.stringify(item) }));
 }
 
-function ApprovalRequest({ activity, conversationId, onChange }: { activity: ToolActivity; conversationId: string; onChange: (status: ToolActivity["status"]) => void }) {
+function ApprovalRequest({ activity, decision, onDecision }: { activity: ToolActivity; decision?: boolean; onDecision: (approved: boolean) => Promise<void> | void }) {
   const [pending, setPending] = useState(false);
   const decide = async (approved: boolean) => {
-    if (!activity.approvalId || pending) return;
+    if (!activity.approvalId || pending || decision !== undefined) return;
     setPending(true);
-    try {
-      await readJson(await fetch(`/api/conversations/${conversationId}/approvals/${activity.approvalId}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved }) }));
-      onChange(approved ? "running" : "denied");
-    } catch { onChange("error"); }
+    try { await onDecision(approved); }
+    catch { /* The workspace displays resume errors next to the conversation. */ }
     finally { setPending(false); }
   };
-  return <ToolApproval tool={activity.name} title={activity.title} description="This tool will write data. Review the arguments before allowing Recon to run it." status={pending ? "approving" : getApprovalStatus(activity)} parameters={approvalParameters(activity.input)} defaultOpen onApprove={() => void decide(true)} onDeny={() => void decide(false)} />;
+  const status = pending ? "approving" : decision === undefined ? getApprovalStatus(activity) : decision ? "approved" : "denied";
+  return <ToolApproval tool={activity.name} title={activity.title} description="This tool will write data. Review the arguments before allowing Recon to run it." status={status} parameters={approvalParameters(activity.input)} defaultOpen={false} onApprove={() => void decide(true)} onDeny={() => void decide(false)} />;
 }
 
-function ChatMessageView({ message, conversationId, busy, onActivityStatus }: { message: UiMessage; conversationId: string | null; busy: boolean; onActivityStatus: (messageId: string, activityId: string, status: ToolActivity["status"]) => void }) {
+function ChatMessageView({ message, busy, approvalChoices, onApprovalChoice }: { message: UiMessage; busy: boolean; approvalChoices: Record<string, boolean>; onApprovalChoice: (messageId: string, activity: ToolActivity, approved: boolean) => Promise<void> }) {
   const assistant = message.role === "assistant";
   const sources = (message.citations || []).map((citation) => ({ id: citation.versionId, title: `${citation.title}${citation.version ? ` · v${citation.version}` : ""}`, domain: "Northwind policy source", url: `/api/policies/${encodeURIComponent(citation.policyId)}/source?versionId=${encodeURIComponent(citation.versionId)}`, icon: <FileText className="size-4" /> }));
   const activityItems = getActivityItems(message.activities);
@@ -122,7 +152,7 @@ function ChatMessageView({ message, conversationId, busy, onActivityStatus }: { 
           if (activity.name === "recon.runtime") return null;
           const finished = activity.status === "success" || activity.status === "error" || activity.status === "denied";
           return <div key={activity.id} className="space-y-2">
-            {activity.approvalId ? <ApprovalRequest activity={activity} conversationId={conversationId || ""} onChange={(status) => onActivityStatus(message.id, activity.id, status)} /> : null}
+            {activity.approvalId ? <ApprovalRequest activity={activity} decision={approvalChoices[activity.id]} onDecision={(approved) => onApprovalChoice(message.id, activity, approved)} /> : null}
             {(!activity.approvalId || finished) ? <ToolResult tool={activity.name} title={activity.title} kind="request" status={activity.status === "success" ? "success" : activity.status === "error" ? "error" : activity.status === "denied" ? "cancelled" : "running"} meta={activity.durationMs ? `${(activity.durationMs / 1000).toFixed(1)}s` : undefined} defaultOpen={false} collapseOnComplete copyText={activity.output}><ToolResultOutput language="json">{activity.output || JSON.stringify(activity.input || {}, null, 2)}</ToolResultOutput></ToolResult> : null}
           </div>;
         })}
@@ -318,6 +348,7 @@ export function ChatWorkspace() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
+  const [approvalChoices, setApprovalChoices] = useState<Record<string, boolean>>({});
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentRef[]>([]);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -332,6 +363,7 @@ export function ChatWorkspace() {
   const createChat = useMutation({ mutationFn: createLocalConversation, onSuccess: async (conversation) => { setActiveId(conversation.id); setLiveMessages([]); setLiveConversationId(null); queryClient.setQueryData(["conversation", conversation.id], conversation); await queryClient.invalidateQueries({ queryKey: ["conversations"] }); } });
   useEffect(() => () => abortRef.current?.abort(), []);
   const messages = useMemo(() => streaming || (selectedId && selectedId === liveConversationId) ? liveMessages : (selected.data?.messages as UiMessage[] | undefined) || (selected.isLoading ? [] : liveMessages), [liveConversationId, liveMessages, selected.data?.messages, selected.isLoading, selectedId, streaming]);
+  const hasPendingApproval = messages.some((message) => message.activities?.some((activity) => activity.approvalId && activity.status === "pending"));
   const filtered = useMemo(() => (conversationList.data || []).filter((item) => item.title.toLowerCase().includes(search.toLowerCase())), [conversationList.data, search]);
   const activeConnections = connectionList.data?.filter((item) => item.enabled) || [];
 
@@ -385,13 +417,97 @@ export function ChatWorkspace() {
   const newConversation = async () => {
     if (uploadProgress.length) { setError("Wait for the current file upload to finish first."); return; }
     discardPendingAttachments(selectedId);
-    abortRef.current?.abort(); setStreaming(false); setError(""); setInput("");
+    abortRef.current?.abort(); setStreaming(false); setError(""); setInput(""); setApprovalChoices({});
     try { await createChat.mutateAsync(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not start a new chat."); }
   };
-  const setActivity = (messageId: string, activityId: string, status: ToolActivity["status"]) => setLiveMessages((current) => current.map((message) => message.id !== messageId ? message : { ...message, activities: message.activities?.map((activity) => activity.id === activityId ? { ...activity, status } : activity) }));
+  const resumeApproval = useCallback(async (messageId: string, decisions: Array<{ callId: string; approved: boolean }>) => {
+    if (!providerSelection) { setPanel("provider"); setError("Set up a model provider before continuing the approved action."); return; }
+    if (!selectedId) { setError("The pending action has no conversation."); return; }
+    const conversationId = selectedId;
+    let conversation = await getLocalConversation(conversationId);
+    if (!conversation) { setError("The local conversation could not be found."); return; }
+    const pendingMessage = conversation.messages.find((message) => message.id === messageId);
+    if (!pendingMessage || pendingMessage.role !== "assistant") { setError("The pending tool request is no longer available."); return; }
+    const assistantMessage: UiMessage = { ...pendingMessage, streaming: true };
+    let turnMessages: UiMessage[] = conversation.messages.map((message) => message.id === messageId ? assistantMessage : message);
+    const updateTurn = (update: (current: UiMessage[]) => UiMessage[]) => { turnMessages = update(turnMessages); setLiveMessages(turnMessages); };
+    conversation = { ...conversation, messages: turnMessages, updatedAt: Date.now() };
+    setLiveMessages(turnMessages); setLiveConversationId(conversationId); setStreaming(true); setError("");
+    try { await saveLocalConversation(conversation); }
+    catch (caught) { setStreaming(false); setError(caught instanceof Error ? caught.message : "Could not save the approval state locally."); return; }
+    const controller = new AbortController(); abortRef.current = controller;
+    const handle = (event: Record<string, unknown>) => {
+      if (event.type === "conversation" && typeof event.title === "string") conversation!.title = event.title;
+      else if (event.type === "text_delta" && typeof event.delta === "string") updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, content: message.content + event.delta } : message));
+      else if (event.type === "activity" && typeof event.label === "string") updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, activities: [...(message.activities || []), { id: crypto.randomUUID(), name: "recon.runtime", title: event.label as string, status: "success" }] } : message));
+      else if (event.type === "tool_start" || event.type === "approval_required") {
+        const activity: ToolActivity = { id: String(event.callId), name: String(event.tool), title: String(event.title || event.tool), status: event.type === "approval_required" ? "pending" : "running", ...(typeof event.approvalId === "string" || event.type === "approval_required" ? { approvalId: String(event.approvalId || event.callId) } : {}), input: event.input };
+        updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
+      } else if (event.type === "tool_result" && event.activity && typeof event.activity === "object") {
+        const activity = event.activity as ToolActivity;
+        updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
+      } else if (event.type === "policy_evidence" && Array.isArray(event.citations)) updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, citations: event.citations as Citation[] } : message));
+      else if (event.type === "message_completed" && event.message && typeof event.message === "object") updateTurn((current) => current.map((message) => message.id === messageId ? { ...(event.message as UiMessage), streaming: false } : message));
+      else if (event.type === "conversation_state") {
+        if (typeof event.summary === "string") conversation!.summary = event.summary;
+        if (event.workingMemory && typeof event.workingMemory === "object") conversation!.workingMemory = event.workingMemory as LocalConversation["workingMemory"];
+        if (Array.isArray(event.contextTranscript)) conversation!.contextTranscript = event.contextTranscript as LocalConversation["contextTranscript"];
+      } else if (event.type === "approval_waiting") updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, streaming: false } : message));
+      else if (event.type === "error" && typeof event.message === "string") setError(event.message);
+      else if (event.type === "stopped") updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, streaming: false, stopped: true } : message));
+    };
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversationId,
+          history: conversation.messages.slice(-30).map(({ id, role, content }) => ({ id, role, content })),
+          agentState: { summary: conversation.summary, workingMemory: conversation.workingMemory, transcript: conversation.contextTranscript },
+          provider: providerSelection,
+          resumeApproval: {
+            assistantMessageId: messageId,
+            decisions,
+            previousContent: pendingMessage.content,
+            previousActivities: pendingMessage.activities || [],
+            previousCitations: pendingMessage.citations || [],
+            ...(pendingMessage.usage ? { previousUsage: pendingMessage.usage } : {}),
+          },
+        }),
+        signal: controller.signal,
+      });
+      await readChatEvents(response, handle);
+      conversation.messages = turnMessages.map((message) => ({ ...message, streaming: false }));
+      conversation.updatedAt = Date.now();
+      await saveLocalConversation(conversation);
+      queryClient.setQueryData(["conversation", conversationId], conversation);
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ["conversation", conversationId] }), queryClient.invalidateQueries({ queryKey: ["conversations"] })]);
+      setApprovalChoices({});
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : "Could not resume the approved action.");
+      setApprovalChoices({});
+      updateTurn((current) => current.map((message) => message.id === messageId ? { ...message, streaming: false } : message));
+      conversation.messages = turnMessages.map((message) => ({ ...message, streaming: false }));
+      conversation.updatedAt = Date.now();
+      await saveLocalConversation(conversation);
+    } finally { setStreaming(false); abortRef.current = null; }
+  }, [providerSelection, queryClient, selectedId, setPanel]);
+
+  const chooseApproval = useCallback(async (messageId: string, activity: ToolActivity, approved: boolean) => {
+    const currentMessages = streaming || liveConversationId === selectedId ? liveMessages : selected.data?.messages as UiMessage[] | undefined || liveMessages;
+    const currentMessage = currentMessages.find((message) => message.id === messageId);
+    if (!currentMessage || !activity.approvalId) return;
+    const pending = (currentMessage.activities || []).filter((item) => item.approvalId && item.status === "pending");
+    const nextChoices = { ...approvalChoices, [activity.id]: approved };
+    setApprovalChoices(nextChoices);
+    if (pending.every((item) => nextChoices[item.id] !== undefined)) {
+      await resumeApproval(messageId, pending.map((item) => ({ callId: item.id, approved: nextChoices[item.id] as boolean })));
+    }
+  }, [approvalChoices, liveConversationId, liveMessages, resumeApproval, selected.data?.messages, selectedId, streaming]);
 
   const submit = useCallback(async (value: string) => {
     if (!value.trim() || streaming) return;
+    if (hasPendingApproval) { setError("Approve or deny the pending tool request before sending another message."); return; }
     if (!providerSelection) { setPanel("provider"); setError("Set up a model provider before starting a chat."); return; }
     if (uploadProgress.length) { setError("Wait for the current file upload to finish first."); return; }
     setError("");
@@ -453,6 +569,7 @@ export function ChatWorkspace() {
           updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []).filter((item) => item.id !== activity.id), activity] } : message));
         } else if (event.type === "policy_evidence" && Array.isArray(event.citations)) updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, citations: event.citations as Citation[] } : message));
         else if (event.type === "message_completed" && event.message && typeof event.message === "object") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...(event.message as UiMessage), streaming: false } : message));
+        else if (event.type === "approval_waiting") updateTurn((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, streaming: false } : message));
         else if (event.type === "conversation_state") {
           if (typeof event.summary === "string") conversation.summary = event.summary;
           if (event.workingMemory && typeof event.workingMemory === "object") conversation.workingMemory = event.workingMemory as LocalConversation["workingMemory"];
@@ -484,7 +601,7 @@ export function ChatWorkspace() {
       await saveLocalConversation(conversation);
       queryClient.setQueryData(["conversation", conversationId], conversation);
     } finally { setStreaming(false); abortRef.current = null; }
-  }, [createChat, pendingAttachments, providerSelection, queryClient, selectedId, setActiveId, setPanel, streaming, uploadProgress.length]);
+  }, [createChat, hasPendingApproval, pendingAttachments, providerSelection, queryClient, selectedId, setActiveId, setPanel, streaming, uploadProgress.length]);
 
   const renameConversation = async (conversation: ConversationItem) => {
     const title = window.prompt("Rename conversation", conversation.title)?.trim();
@@ -521,13 +638,13 @@ export function ChatWorkspace() {
       <AnimatedSidebarInset className="min-h-0 bg-[#0d0e12]">
         <header className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.08] px-4 sm:px-6"><div className="flex min-w-0 items-center gap-2.5"><AnimatedSidebarTrigger className="rounded-md p-1.5 text-neutral-400 hover:bg-white/5 hover:text-white"><PanelLeft className="size-4" /></AnimatedSidebarTrigger><p className="truncate text-xs text-neutral-500">Northwind <span className="mx-1.5 text-neutral-700">/</span> Assistant</p></div><div className="flex items-center gap-2"><span className="hidden items-center gap-1.5 rounded-full border border-white/10 px-3 py-1.5 text-[11px] text-neutral-400 sm:flex"><span className={`size-1.5 rounded-full ${activeConnections.length ? "bg-emerald-400" : "bg-amber-400"}`} />{activeConnections.length ? `${activeConnections.length} MCP connection${activeConnections.length > 1 ? "s" : ""} configured` : "Connect an MCP server"}</span>{providerSelection ? <span className="hidden text-[11px] text-neutral-500 md:block">{providerSelection.provider} · {providerSelection.model}</span> : null}<button onClick={() => setPanel("connections")} className="rounded-lg border border-white/10 p-2 text-neutral-400 hover:bg-white/5 hover:text-white" aria-label="MCP settings"><PlugZap className="size-4" /></button><button onClick={() => setPanel("provider")} className="rounded-lg border border-white/10 p-2 text-neutral-400 hover:bg-white/5 hover:text-white" aria-label="Model settings"><Settings2 className="size-4" /></button></div></header>
         <MessageScroller busy={streaming} navigation="rail" className="min-h-0 flex-1" viewportClassName="px-3 py-5 sm:px-5" contentClassName="mx-auto min-h-full w-full max-w-3xl">
-          {active ? <MessageGroup spacing="default">{messages.map((message) => <ChatMessageView key={message.id} message={message} conversationId={selectedId} busy={streaming} onActivityStatus={setActivity} />)}</MessageGroup> : <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-4 pb-10 text-center"><div className="mb-5 grid size-14 place-items-center rounded-2xl border border-violet-300/15 bg-violet-300/[0.07] text-violet-200"><Bot className="size-7" /></div><p className="text-xs uppercase tracking-[0.2em] text-violet-300">Northwind assistant</p><h1 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-4xl">What can I help with?</h1><p className="mt-3 max-w-lg text-sm leading-6 text-neutral-400">Ask a general question or talk through a Northwind work decision. Recon checks connected policies when they matter and explains what it finds.</p><div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-2">{["What should I check before a production release?", "Should I commit credentials to the repository?", "Show me a Python binary search implementation."].map((prompt) => <button key={prompt} onClick={() => void submit(prompt)} className="rounded-xl border border-white/[0.09] bg-white/[0.02] p-4 text-left text-sm text-neutral-300 transition hover:border-violet-300/25 hover:bg-violet-300/[0.04]">{prompt}<span className="mt-2 block text-xs text-neutral-500">Start a conversation <span className="text-violet-300">→</span></span></button>)}</div></div>}
+          {active ? <MessageGroup spacing="default">{messages.map((message) => <ChatMessageView key={message.id} message={message} busy={streaming} approvalChoices={approvalChoices} onApprovalChoice={chooseApproval} />)}</MessageGroup> : <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-4 pb-10 text-center"><div className="mb-5 grid size-14 place-items-center rounded-2xl border border-violet-300/15 bg-violet-300/[0.07] text-violet-200"><Bot className="size-7" /></div><p className="text-xs uppercase tracking-[0.2em] text-violet-300">Northwind assistant</p><h1 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-4xl">What can I help with?</h1><p className="mt-3 max-w-lg text-sm leading-6 text-neutral-400">Ask a general question or talk through a Northwind work decision. Recon checks connected policies when they matter and explains what it finds.</p><div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-2">{["What should I check before a production release?", "Should I commit credentials to the repository?", "Show me a Python binary search implementation."].map((prompt) => <button key={prompt} onClick={() => void submit(prompt)} className="rounded-xl border border-white/[0.09] bg-white/[0.02] p-4 text-left text-sm text-neutral-300 transition hover:border-violet-300/25 hover:bg-violet-300/[0.04]">{prompt}<span className="mt-2 block text-xs text-neutral-500">Start a conversation <span className="text-violet-300">→</span></span></button>)}</div></div>}
           {error ? <div role="alert" className="mx-auto mt-4 max-w-3xl rounded-xl border border-rose-400/20 bg-rose-400/[0.06] px-4 py-3 text-sm leading-6 text-rose-100">{error}<button onClick={() => setError("")} className="ml-3 text-rose-300 underline">Dismiss</button></div> : null}
         </MessageScroller>
         <div className="shrink-0 border-t border-white/[0.08] bg-[#0d0e12] px-3 py-3 sm:px-5 sm:py-4"><div className="mx-auto max-w-3xl">
           {pendingAttachments.length || uploadProgress.length ? <div className="mb-2 flex flex-wrap gap-2">{pendingAttachments.map((file) => <div key={file.id} className="group relative flex max-w-56 items-center gap-2 overflow-hidden rounded-lg border border-white/10 bg-white/[0.035] pr-2 text-xs text-neutral-300">{file.kind === "image" ? <Image src={`/api/files/${file.id}`} alt={file.name} width={52} height={44} unoptimized className="h-11 w-13 object-cover" /> : <FileText className="ml-2 size-4 shrink-0 text-violet-300" />}<span className="truncate py-2">{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} onClick={() => { if (selectedId) void fetch(`/api/files/${file.id}?conversationId=${encodeURIComponent(selectedId)}`, { method: "DELETE" }); setPendingAttachments((current) => current.filter((item) => item.id !== file.id)); }} className="rounded p-1 text-neutral-500 hover:bg-white/10 hover:text-white"><X className="size-3.5" /></button></div>)}{uploadProgress.map((file) => <div key={file.id} className="min-w-40 rounded-lg border border-white/10 bg-white/[0.035] px-3 py-2 text-xs text-neutral-300"><div className="flex justify-between gap-3"><span className="max-w-36 truncate">{file.name}</span><span className="text-neutral-500">{file.percent}%</span></div><div className="mt-1.5 h-1 overflow-hidden rounded bg-white/10"><div className="h-full bg-violet-400 transition-[width]" style={{ width: `${file.percent}%` }} /></div></div>)}</div> : null}
           <input ref={fileInputRef} type="file" multiple accept=".pdf,.docx,.txt,.md,.markdown,.csv,.json,.png,.jpg,.jpeg,.webp" className="hidden" onChange={(event) => { void attachFiles(event.target.files); event.currentTarget.value = ""; }} />
-          <PromptInput value={input} onValueChange={setInput} disabled={!localDatabase.isSuccess || selected.isLoading || uploadProgress.length > 0} actions={[{ value: "attach", label: "Attach files", description: "PDF, DOCX, text, data, or image", icon: <Paperclip className="size-4" /> }]} onAction={() => fileInputRef.current?.click()} loading={streaming} onStop={() => abortRef.current?.abort()} onSubmit={(value) => void submit(value)} minRows={1} maxRows={6} placeholder={localDatabase.isError ? "Local SQLite storage is unavailable" : "Message Recon…"} aria-label="Message Recon" />
+          <PromptInput value={input} onValueChange={setInput} disabled={!localDatabase.isSuccess || selected.isLoading || uploadProgress.length > 0 || hasPendingApproval} actions={[{ value: "attach", label: "Attach files", description: "PDF, DOCX, text, data, or image", icon: <Paperclip className="size-4" /> }]} onAction={() => fileInputRef.current?.click()} loading={streaming} onStop={() => abortRef.current?.abort()} onSubmit={(value) => void submit(value)} minRows={1} maxRows={6} placeholder={hasPendingApproval ? "Approve or deny the pending tool action" : localDatabase.isError ? "Local SQLite storage is unavailable" : "Message Recon…"} aria-label="Message Recon" />
           {localDatabase.isError ? <p role="alert" className="mt-2 text-center text-xs text-rose-300">Local conversation storage failed: {localDatabase.error.message}</p> : null}
           <p className="mt-2 text-center text-[10px] text-neutral-600">Recon checks policy through MCP. It does not deploy or make company changes for you.</p></div></div>
       </AnimatedSidebarInset>
