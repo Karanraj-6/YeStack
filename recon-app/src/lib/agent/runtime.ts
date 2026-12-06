@@ -34,7 +34,7 @@ import { findRelevantWorkspaceMemories } from "@/lib/server/memory";
 export type AgentEvent = Record<string, unknown> & { type: string };
 type Emit = (event: AgentEvent) => void;
 
-type PartialToolCall = { id: string; name: string; arguments: string };
+type PartialToolCall = { id: string; name: string; arguments: string; thoughtSignature?: string };
 type PolicyEvidence = { citation: Citation; content: string };
 type McpAgentTool = {
   id: string;
@@ -404,8 +404,13 @@ export async function runAgent(input: {
         ? {
             role: "assistant",
             content: roundText || null,
-            tool_calls: calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })),
-          }
+            tool_calls: calls.map((call) => ({
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: call.arguments },
+              ...(call.thoughtSignature ? { extra_content: { google: { thought_signature: call.thoughtSignature } } } : {}),
+            })),
+          } as ChatCompletionMessageParam
         : { role: "assistant", content: roundText };
       input.conversation.transcript.push(assistantTurn);
       await persist(input.sessionId, input.conversationId, input.conversation);

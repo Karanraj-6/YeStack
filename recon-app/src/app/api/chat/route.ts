@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getProvider, type ProviderSelection } from "@/lib/llm/provider";
+import { getProvider, providerErrorMessage, type ProviderSelection } from "@/lib/llm/provider";
 import {
   createConversation,
   getConversation,
@@ -126,7 +126,7 @@ export async function POST(request: Request) {
               emit: send,
             });
           } catch (error) {
-            const message = error instanceof Error ? error.message : "The assistant request failed.";
+            const message = providerErrorMessage(error);
             if (!conversation.messages.some((item) => item.id === assistantMessage.id)) {
               assistantMessage.content = streamedText || (request.signal.aborted ? "Generation stopped before Recon completed a response." : "Recon could not complete this response. You can try again.");
               assistantMessage.stopped = request.signal.aborted;

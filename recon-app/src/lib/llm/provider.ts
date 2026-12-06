@@ -7,7 +7,7 @@ export type ProviderSelection =
   | { provider: "openrouter"; apiKey: string; model: string }
   | { provider: "litellm"; apiKey?: string; model: string; baseUrl: string };
 
-export type ToolCall = { id: string; name: string; arguments: string };
+export type ToolCall = { id: string; name: string; arguments: string; thoughtSignature?: string };
 export type ProviderChunk = {
   textDelta?: string;
   toolCalls?: ToolCall[];
@@ -32,6 +32,25 @@ export type ModelClient = {
     maxTokens: number;
   }): Promise<string>;
 };
+
+export function providerErrorMessage(error: unknown) {
+  let message = error instanceof Error ? error.message : "The model request failed.";
+  for (let depth = 0; depth < 3; depth += 1) {
+    try {
+      const parsed: unknown = JSON.parse(message);
+      if (!parsed || typeof parsed !== "object") break;
+      const root = parsed as Record<string, unknown>;
+      const detail = root.error && typeof root.error === "object"
+        ? (root.error as Record<string, unknown>).message
+        : root.message;
+      if (typeof detail !== "string" || detail === message) break;
+      message = detail;
+    } catch {
+      break;
+    }
+  }
+  return message;
+}
 
 function decodeArguments(value: unknown) {
   if (value && typeof value === "object") return value as Record<string, unknown>;
@@ -60,7 +79,22 @@ function openAiMessageParts(content: unknown): Part[] {
   });
 }
 
-function geminiContents(messages: ChatCompletionMessageParam[]) {
+type GeminiToolMetadata = { extra_content?: { google?: { thought_signature?: string } } };
+
+export function extractGeminiToolCalls(parts: Part[]): ToolCall[] {
+  return parts.flatMap((part, index) => {
+    const functionCall = part.functionCall;
+    if (!functionCall?.name) return [];
+    return [{
+      id: functionCall.id || `${functionCall.name}-${index}`,
+      name: functionCall.name,
+      arguments: JSON.stringify(functionCall.args || {}),
+      ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {}),
+    }];
+  });
+}
+
+export function geminiContents(messages: ChatCompletionMessageParam[]) {
   const system: string[] = [];
   const contents: Content[] = [];
   const functionNames = new Map<string, string>();
@@ -80,7 +114,11 @@ function geminiContents(messages: ChatCompletionMessageParam[]) {
         for (const call of message.tool_calls) {
           if (call.type !== "function") continue;
           functionNames.set(call.id, call.function.name);
-          parts.push({ functionCall: { name: call.function.name, args: decodeArguments(call.function.arguments), id: call.id } });
+          const thoughtSignature = (call as typeof call & GeminiToolMetadata).extra_content?.google?.thought_signature;
+          parts.push({
+            functionCall: { name: call.function.name, args: decodeArguments(call.function.arguments), id: call.id },
+            ...(thoughtSignature ? { thoughtSignature } : {}),
+          });
         }
       }
       if (parts.length) contents.push({ role: "model", parts });
@@ -104,6 +142,18 @@ function geminiContents(messages: ChatCompletionMessageParam[]) {
   return { contents, systemInstruction: system.join("\n\n") };
 }
 
+function withoutGeminiToolMetadata(messages: ChatCompletionMessageParam[]): ChatCompletionMessageParam[] {
+  return messages.map((message) => {
+    if (message.role !== "assistant" || !("tool_calls" in message) || !message.tool_calls) return message;
+    const toolCalls = message.tool_calls.map((call) => {
+      const standardCall = { ...call } as typeof call & GeminiToolMetadata;
+      delete standardCall.extra_content;
+      return standardCall;
+    });
+    return { ...message, tool_calls: toolCalls } as ChatCompletionMessageParam;
+  });
+}
+
 function createOpenAiCompatible(selection: Extract<ProviderSelection, { provider: "openrouter" | "litellm" }>): ModelClient {
   const providerName = selection.provider === "openrouter" ? "OpenRouter" : "LiteLLM";
   const baseURL = selection.provider === "openrouter" ? "https://openrouter.ai/api/v1" : selection.baseUrl;
@@ -122,7 +172,7 @@ function createOpenAiCompatible(selection: Extract<ProviderSelection, { provider
         model: selection.model,
         temperature: input.temperature,
         max_tokens: input.maxTokens,
-        messages: input.messages,
+        messages: withoutGeminiToolMetadata(input.messages),
         ...(input.tools.length ? { tools: input.tools, tool_choice: "auto" as const } : {}),
         stream_options: { include_usage: true },
         stream: true,
@@ -151,7 +201,7 @@ function createOpenAiCompatible(selection: Extract<ProviderSelection, { provider
         model: selection.model,
         temperature: input.temperature,
         max_tokens: input.maxTokens,
-        messages: input.messages,
+        messages: withoutGeminiToolMetadata(input.messages),
       }, input.signal ? { signal: input.signal } : undefined);
       const content = response.choices[0]?.message.content;
       return typeof content === "string" ? content : "";
@@ -199,12 +249,16 @@ function createGemini(selection: Extract<ProviderSelection, { provider: "gemini"
         const usage = chunk.usageMetadata;
         if (typeof usage?.promptTokenCount === "number") promptTokens = usage.promptTokenCount;
         if (typeof usage?.candidatesTokenCount === "number") completionTokens = usage.candidatesTokenCount;
-        const functionCalls = chunk.functionCalls || chunk.candidates?.[0]?.content?.parts?.flatMap((part) => part.functionCall ? [part.functionCall] : []) || [];
-        for (const [index, functionCall] of functionCalls.entries()) {
-          const name = functionCall.name;
-          if (!name) continue;
-          const id = functionCall.id || `${name}-${index}`;
-          calls.set(id, { id, name, arguments: JSON.stringify(functionCall.args || {}) });
+        const parts = chunk.candidates?.[0]?.content?.parts || [];
+        const callsFromParts = extractGeminiToolCalls(parts);
+        const functionCalls: ToolCall[] = callsFromParts.length ? callsFromParts : (chunk.functionCalls || []).flatMap((functionCall, index) => functionCall.name ? [{
+          id: functionCall.id || `${functionCall.name}-${index}`,
+          name: functionCall.name,
+          arguments: JSON.stringify(functionCall.args || {}),
+        }] : []);
+        for (const call of functionCalls) {
+          const previous = calls.get(call.id);
+          calls.set(call.id, { ...previous, ...call, thoughtSignature: call.thoughtSignature || previous?.thoughtSignature });
         }
       }
       if (promptTokens !== undefined || completionTokens !== undefined) yield {

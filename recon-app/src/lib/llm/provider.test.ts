@@ -1,11 +1,41 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getProvider } from "./provider";
+import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+import { extractGeminiToolCalls, geminiContents, getProvider, providerErrorMessage } from "./provider";
 
 test("Gemini selection builds the native Google SDK provider", () => {
   const provider = getProvider({ provider: "gemini", apiKey: "runtime-test-key", model: "gemini-2.5-flash" });
   assert.equal(provider.provider, "Gemini");
   assert.equal(provider.model, "gemini-2.5-flash");
+});
+
+test("Gemini function-call thought signatures survive provider normalization", () => {
+  const signature = "opaque-signature-value";
+  const calls = extractGeminiToolCalls([
+    { functionCall: { id: "call-1", name: "search_policy", args: { query: "release" } }, thoughtSignature: signature },
+    { functionCall: { id: "call-2", name: "get_policy", args: { policyId: "p-1" } } },
+  ]);
+  assert.equal(calls[0]?.thoughtSignature, signature);
+  assert.equal(calls[1]?.thoughtSignature, undefined);
+
+  const historyMessage = {
+    role: "assistant",
+    content: null,
+    tool_calls: [{
+      id: "call-1",
+      type: "function",
+      function: { name: "search_policy", arguments: "{\"query\":\"release\"}" },
+      extra_content: { google: { thought_signature: signature } },
+    }],
+  } as unknown as ChatCompletionMessageParam;
+  const normalized = geminiContents([historyMessage]);
+  assert.equal(normalized.contents[0]?.parts?.[0]?.thoughtSignature, signature);
+});
+
+test("provider errors unwrap nested JSON into readable messages", () => {
+  const inner = JSON.stringify({ error: { message: "Function call is missing a thought signature." } });
+  const error = new Error(JSON.stringify({ error: { message: inner } }));
+  assert.equal(providerErrorMessage(error), "Function call is missing a thought signature.");
 });
 
 test("OpenRouter selection accepts a user-provided key and model", () => {
