@@ -309,6 +309,7 @@ export function ChatWorkspace() {
   const setActiveId = useWorkspaceStore((state) => state.setActiveConversationId);
   const providerSelection = useProviderStore((state) => state.selection);
   const [liveMessages, setLiveMessages] = useState<UiMessage[]>([]);
+  const [liveConversationId, setLiveConversationId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const panel = useWorkspaceStore((state) => state.panel);
@@ -326,9 +327,9 @@ export function ChatWorkspace() {
   const selectedId = activeId || conversationList.data?.[0]?.id || null;
   const selected = useQuery({ queryKey: ["conversation", selectedId], enabled: Boolean(selectedId) && workspaceSession.isSuccess, queryFn: async () => (await readJson<{ conversation: { id: string; title: string; messages: ChatMessage[] } }>(await fetch(`/api/conversations/${selectedId}`))).conversation });
   const connectionList = useQuery({ queryKey: ["connections"], enabled: workspaceSession.isSuccess, queryFn: async () => (await readJson<{ connections: ConnectionItem[] }>(await fetch("/api/connections"))).connections });
-  const createChat = useMutation({ mutationFn: async () => { await queryClient.ensureQueryData({ queryKey: ["workspace-session"], queryFn: async () => readJson<{ ready: true }>(await fetch("/api/session")) }); return (await readJson<{ conversation: { id: string; title: string } }>(await fetch("/api/conversations", { method: "POST" }))).conversation; }, onSuccess: async (conversation) => { setActiveId(conversation.id); setLiveMessages([]); await queryClient.invalidateQueries({ queryKey: ["conversations"] }); } });
+  const createChat = useMutation({ mutationFn: async () => { await queryClient.ensureQueryData({ queryKey: ["workspace-session"], queryFn: async () => readJson<{ ready: true }>(await fetch("/api/session")) }); return (await readJson<{ conversation: { id: string; title: string } }>(await fetch("/api/conversations", { method: "POST" }))).conversation; }, onSuccess: async (conversation) => { setActiveId(conversation.id); setLiveMessages([]); setLiveConversationId(null); await queryClient.invalidateQueries({ queryKey: ["conversations"] }); } });
   useEffect(() => () => abortRef.current?.abort(), []);
-  const messages = useMemo(() => streaming ? liveMessages : (selected.data?.messages as UiMessage[] | undefined) || (selected.isLoading ? [] : liveMessages), [liveMessages, selected.data?.messages, selected.isLoading, streaming]);
+  const messages = useMemo(() => streaming || (selectedId && selectedId === liveConversationId) ? liveMessages : (selected.data?.messages as UiMessage[] | undefined) || (selected.isLoading ? [] : liveMessages), [liveConversationId, liveMessages, selected.data?.messages, selected.isLoading, selectedId, streaming]);
   const filtered = useMemo(() => (conversationList.data || []).filter((item) => item.title.toLowerCase().includes(search.toLowerCase())), [conversationList.data, search]);
   const activeConnections = connectionList.data?.filter((item) => item.enabled) || [];
 
@@ -400,15 +401,22 @@ export function ChatWorkspace() {
     const at = Date.now();
     const userMessage: UiMessage = { id: crypto.randomUUID(), role: "user", content: value, createdAt: at, ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
     const assistantMessage: UiMessage = { id: crypto.randomUUID(), role: "assistant", content: "", createdAt: at, activities: [], citations: [], streaming: true };
-    setLiveMessages([...messages, userMessage, assistantMessage]); setInput(""); setStreaming(true);
+    setLiveMessages([...messages, userMessage, assistantMessage]); setLiveConversationId(conversationId); setInput(""); setStreaming(true);
     const controller = new AbortController(); abortRef.current = controller;
     try {
-      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId, message: value, provider: providerSelection, ...(pendingAttachments.length ? { attachmentIds: pendingAttachments.map((file) => file.id) } : {}) }), signal: controller.signal });
+      const history = messages.filter((message) => message.role === "user" || message.role === "assistant").slice(-30).map(({ role, content }) => ({ role, content }));
+      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId, message: value, history, provider: providerSelection, ...(pendingAttachments.length ? { attachmentIds: pendingAttachments.map((file) => file.id) } : {}) }), signal: controller.signal });
       if (!response.ok || !response.body) { const failure = await response.json().catch(() => ({})) as { error?: string }; throw new Error(failure.error || `Chat request failed (${response.status}).`); }
       setPendingAttachments([]);
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
       const handle = (event: Record<string, unknown>) => {
-        if (event.type === "conversation" && typeof event.conversationId === "string") setActiveId(event.conversationId);
+        if (event.type === "conversation" && typeof event.conversationId === "string") {
+          const id = event.conversationId;
+          const title = typeof event.title === "string" ? event.title : "New chat";
+          setActiveId(id);
+          queryClient.setQueryData<ConversationItem[]>(["conversations"], (current = []) => [{ id, title, updatedAt: Date.now() }, ...current.filter((item) => item.id !== id)]);
+          void fetch(`/api/conversations/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) }).catch(() => undefined);
+        }
         else if (event.type === "text_delta" && typeof event.delta === "string") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, content: message.content + event.delta } : message));
         else if (event.type === "activity" && typeof event.label === "string") setLiveMessages((current) => current.map((message) => message.id === assistantMessage.id ? { ...message, activities: [...(message.activities || []), { id: crypto.randomUUID(), name: "recon.runtime", title: event.label as string, status: "success" }] } : message));
         else if (event.type === "tool_start" || event.type === "approval_required") {

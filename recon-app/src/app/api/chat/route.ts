@@ -21,8 +21,9 @@ const ProviderRequestSchema = z.discriminatedUnion("provider", [
 ]);
 
 const RequestSchema = z.object({
-  conversationId: z.string().nullable().optional(),
+  conversationId: z.string().uuid().nullable().optional(),
   message: z.string().trim().min(1).max(20_000),
+  history: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().max(20_000) }).strict()).max(30).optional(),
   attachmentIds: z.array(z.string().min(1)).max(8).optional(),
   provider: ProviderRequestSchema,
 }).strict();
@@ -48,11 +49,23 @@ export async function POST(request: Request) {
 
   try {
     const sessionId = await getWorkspaceSession();
-    const created = body.conversationId ? null : await createConversation(sessionId);
-    const id = body.conversationId || created?._id.toString();
-    if (!id) return jsonError("Could not create the conversation.", 503);
-    const conversation = created || await getConversation(sessionId, id);
-    if (!conversation) return jsonError("Conversation not found.", 404);
+    let conversation = body.conversationId ? await getConversation(sessionId, body.conversationId) : null;
+    if (!conversation) {
+      // Vercel may isolate conversation CRUD and chat in different serverless
+      // instances. Rehydrate recent turns when chat cannot see the in-memory record.
+      conversation = await createConversation(sessionId, body.conversationId || undefined);
+      const history = body.history || [];
+      conversation.transcript = history.map(({ role, content }) => ({ role, content }));
+      conversation.messages = history.map(({ role, content }, index) => ({
+        id: randomUUID(),
+        role,
+        content,
+        createdAt: Date.now() - (history.length - index),
+      }));
+      const firstUserMessage = history.find((message) => message.role === "user")?.content;
+      if (firstUserMessage) conversation.title = firstUserMessage.replace(/\s+/g, " ").slice(0, 72) || "New chat";
+    }
+    const id = conversation._id;
 
     const attachmentIds = body.attachmentIds || [];
     const attachments = attachmentIds.length ? await getAttachments(sessionId, id, attachmentIds) : [];

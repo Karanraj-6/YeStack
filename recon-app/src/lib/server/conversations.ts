@@ -73,10 +73,10 @@ function ownedConversation(sessionId: string, id: string) {
   return record?.sessionId === sessionId ? record : null;
 }
 
-export async function createConversation(sessionId: string): Promise<ConversationRecord> {
+export async function createConversation(sessionId: string, requestedId?: string): Promise<ConversationRecord> {
   const now = Date.now();
   const record: ConversationRecord = {
-    _id: randomUUID(),
+    _id: requestedId || randomUUID(),
     sessionId,
     title: "New chat",
     createdAt: now,
@@ -88,6 +88,7 @@ export async function createConversation(sessionId: string): Promise<Conversatio
     compactedThrough: 0,
     pendingApprovals: [],
   };
+  if (conversations.has(record._id)) throw new Error("Conversation ID is already in use.");
   conversations.set(record._id, record);
   return record;
 }
